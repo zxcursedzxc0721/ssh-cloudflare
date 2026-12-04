@@ -81,6 +81,37 @@ ssh -p 2222 <юзер>@127.0.0.1        # параллельно можно вт
 bridge переподключается, новое подключение вытесняет зомби-сокет, слушатель
 bridge остаётся открытым.
 
+### 5. Телефон (Termux) — подключение с телефона
+
+Бинарники для Android собираются кросс-компиляцией (CGO off, статический
+ELF — совместим с bionic в Termux):
+
+```powershell
+.\build.ps1
+# → dist/ssh-bridge-termux-arm64.tar.gz   (большинство телефонов)
+# → dist/ssh-bridge-termux-arm.tar.gz     (старые armv7)
+```
+
+Перенеси tar.gz на телефон (USB, облако, `adb push` — как удобно), дальше
+в Termux:
+
+```sh
+pkg install openssh
+cd ~/storage/download                     # или куда положил архив
+tar -xzf ssh-bridge-termux-arm64.tar.gz
+cd ssh-bridge-termux-arm64
+sh install.sh                             # кладёт в ~/ssh-bridge, пишет config.env
+nano ~/ssh-bridge/config.env              # TUNNEL_ID + SSH_BRIDGE_MASTER
+sh ~/ssh-bridge/start.sh                  # поднять мост (в отдельной сессии Termux)
+ssh -p 2222 <юзер>@127.0.0.1              # ssh с телефона на домашний ПК
+```
+
+sshd на ПК с `PasswordAuthentication no` — сгенерируй ключ на телефоне
+(`ssh-keygen -t ed25519`) и добавь `id_ed25519.pub` в `authorized_keys` на ПК.
+Чтобы Android не усыплял Termux: `termux-wake-lock` + исключить Termux из
+оптимизации батареи. Пакет также содержит `agent` — им можно открыть доступ
+к самому телефону (Termux `sshd` слушает `8022`), см. `termux/README.txt`.
+
 ## Тесты
 
 ```powershell
