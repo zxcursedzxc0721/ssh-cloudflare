@@ -1,0 +1,12 @@
+name = "ssh-bridge-relay"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# Durable Object: по одному инстансу на туннель, склеивает два WebSocket
+[[durable_objects.bindings]]
+name = "TUNNEL"
+class_name = "Tunnel"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Tunnel"]

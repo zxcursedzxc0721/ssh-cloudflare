@@ -1,0 +1,40 @@
+export { Tunnel } from "./tunnel";
+import type { Env } from "./env";
+
+/**
+ * ssh-bridge relay — точка входа.
+ *
+ * Маршрутизация:
+ *   GET /            — health/инфо
+ *   WS   /t/<id>     — WebSocket-туннель; id (8..64 символа [A-Za-z0-9_-])
+ *                     определяет Durable Object Tunnel (idFromName → глобально
+ *                     один и тот же инстанс, независимо от colo).
+ */
+const TUNNEL_PATH = /^\/t\/([A-Za-z0-9_-]{8,64})$/;
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+
+    if (url.pathname === "/" || url.pathname === "/health") {
+      return new Response("ssh-bridge relay ok\n", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+
+    const m = url.pathname.match(TUNNEL_PATH);
+    if (!m) {
+      return new Response("connect via websocket to /t/<tunnel_id>\n", { status: 404 });
+    }
+
+    const upgrade = req.headers.get("Upgrade");
+    if (!upgrade || upgrade.toLowerCase() !== "websocket") {
+      return new Response("websocket upgrade required\n", { status: 426 });
+    }
+
+    const tunnelId = m[1]!;
+    const stub = env.TUNNEL.get(env.TUNNEL.idFromName(tunnelId));
+    return stub.fetch(req);
+  },
+} satisfies ExportedHandler<Env>;
