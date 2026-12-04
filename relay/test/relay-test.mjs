@@ -1,12 +1,14 @@
 /**
- * Интеграционный тест релея: два WS-клиента (agent + client) против wrangler dev.
- * Запуск:  npm test   (relay должен быть поднят: npx wrangler dev)
+ * Интеграционный тест релея: два WS-клиента (agent + client) против wrangler dev
+ * или прода (RELAY_URL). Запуск: npm test / RELAY_URL=... node test/relay-test.mjs
  *
- * Проверяет: health, hello/авторизацию, pairing, форвард бинарных кадров
- * в обе стороны, ping/pong, busy для второго клиента, отказ по токену,
- * отказ на бинарник до hello, peer_closed, переиспользование туннеля.
+ * Фаза 2: токен = HMAC-SHA256(мастер, tunnel_id) — мастер берётся из .dev.vars.
+ * Проверяет: health, hello/авторизацию (в т.ч. неверный токен), pairing,
+ * форвард бинарных кадров в обе стороны, ping/pong, takeover вторым клиентом,
+ * takeover переподключением агента, переиспользование туннеля.
  */
 import { readFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
@@ -18,8 +20,11 @@ const TUNNEL = "testtunnel1";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const devVars = readFileSync(join(here, "..", ".dev.vars"), "utf8");
-const TOKEN = /AUTH_TOKEN=(\S+)/.exec(devVars)?.[1];
-assert.ok(TOKEN, "AUTH_TOKEN not found in .dev.vars");
+const MASTER = /AUTH_TOKEN=(\S+)/.exec(devVars)?.[1];
+assert.ok(MASTER, "AUTH_TOKEN not found in .dev.vars");
+
+// Фаза 2: per-tunnel токен выводится из мастер-токена (как это делает релей)
+const TOKEN = createHmac("sha256", MASTER).update(TUNNEL).digest("hex");
 
 class Client {
   constructor(label, url) {
@@ -162,7 +167,7 @@ async function main() {
   await agent.connect();
   agent.hello("agent");
   assert.deepEqual(await agent.nextJson(), { v: 1, ok: true });
-  ok("agent hello accepted");
+  ok("agent hello accepted (HMAC token)");
 
   const client = new Client("client", tunnelUrl());
   await client.connect();
@@ -184,45 +189,42 @@ async function main() {
   assert.deepEqual(await client.nextJson(), { v: 1, pong: true });
   ok("ping/pong");
 
-  // 6. второй клиент во время сессии → busy
-  {
-    const c2 = new Client("client2", tunnelUrl());
-    await c2.connect();
-    c2.hello("client");
-    const resp = await c2.nextJson();
-    assert.deepEqual(resp, { v: 1, ok: false, error: "busy" });
-    const cl = await c2.nextClose();
-    assert.equal(cl.code, 4409);
-    ok("second client rejected while session active (4409)");
-  }
-
-  // 7. дисконнект клиента → agent получает peer_closed
-  client.close();
-  assert.deepEqual(await agent.nextJson(), { v: 1, event: "peer_closed" });
-  ok("client disconnect → peer_closed to agent");
-
-  // 8. туннель переиспользуется новым клиентом
-  const client2 = new Client("client2b", tunnelUrl());
+  // 6. takeover второго клиента (фаза 3–4: busy → замена)
+  const client2 = new Client("client2", tunnelUrl());
   await client2.connect();
   client2.hello("client");
   assert.deepEqual(await client2.nextJson(), { v: 1, ok: true });
+  assert.deepEqual(await agent.nextJson(), { v: 1, event: "peer_closed" });
+  // onLeave склеивает новую пару: агент получает paired повторно
   assert.deepEqual(await agent.nextJson(), { v: 1, event: "paired" });
   assert.deepEqual(await client2.nextJson(), { v: 1, event: "paired" });
-  client2.sendBytes("second-session");
-  assert.equal(await agent.nextBinary(), "second-session");
-  ok("tunnel reuse: new session pairs and forwards");
+  const oldCl = await client.nextClose();
+  assert.equal(oldCl.code, 4410);
+  ok("second client takes over (old gets 4410, agent peer_closed + re-pair)");
 
-  // 9. реконнект агента вытесняет старый сокет
+  // 7. новый клиент работает с агентом
+  client2.sendBytes("after-takeover");
+  assert.equal(await agent.nextBinary(), "after-takeover");
+  ok("session works after client takeover");
+
+  // 8. takeover переподключением агента
   const agent2 = new Client("agent2", tunnelUrl());
   await agent2.connect();
   agent2.hello("agent");
   assert.deepEqual(await agent2.nextJson(), { v: 1, ok: true });
-  // старый agent закрыт (kick), клиент получает peer_closed
   assert.deepEqual(await client2.nextJson(), { v: 1, event: "peer_closed" });
-  ok("agent reconnect kicks old socket (takeover)");
+  assert.deepEqual(await agent2.nextJson(), { v: 1, event: "paired" });
+  assert.deepEqual(await client2.nextJson(), { v: 1, event: "paired" });
+  const oldAg = await agent.nextClose();
+  assert.equal(oldAg.code, 4410);
+  ok("agent reconnect takes over (old gets 4410, both re-pair)");
+
+  // 9. переиспользование: данные идут через новую пару
+  client2.sendBytes("second-session");
+  assert.equal(await agent2.nextBinary(), "second-session");
+  ok("tunnel reuse: new pair forwards");
 
   client2.close();
-  agent.close();
   agent2.close();
 
   console.log(`\n${passed} assertions passed`);

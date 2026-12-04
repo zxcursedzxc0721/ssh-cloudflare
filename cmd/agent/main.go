@@ -1,24 +1,29 @@
-// agent — запускается на домашнем ПК (без белого IP).
+// agent — запускается на домашнем ПК (без белого IP), фазы 3–4.
 //
-// Держит постоянное WebSocket-подключение к релей, по событию "paired"
-// дозванивается до локального sshd и двунаправленно копирует байты
-// между TCP-сессией и WebSocket. Сессия закрывается либо по peer_closed,
-// либо когда sshd оборвёт соединение — тогда агент закрывает WS,
-// чтобы релей сообщил об этом bridge'у.
+// Держит постоянное WebSocket-подключение к релей; после события "paired"
+// поднимает yamux-сервер поверх WS. Каждый входящий yamux-поток — отдельная
+// SSH-сессия: агент дозванивается до локального sshd и копирует байты.
+// Несколько параллельных ssh/scp идут через одно WS-соединение.
+//
+// При обрыве WS (дренаж CF, сеть) — переподключение с backoff+джиттером;
+// новое подключение вытесняет старый сокет на релей (takeover).
 package main
 
 import (
 	"flag"
+	"io"
 	"log"
 	"net"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/hashicorp/yamux"
 
 	"sshbridge/internal/protocol"
+	"sshbridge/internal/reconnect"
 	"sshbridge/internal/relayclient"
+	"sshbridge/internal/wstransport"
 )
 
 func envOr(key, def string) string {
@@ -28,192 +33,122 @@ func envOr(key, def string) string {
 	return def
 }
 
-// session — одна активная TCP-сессия с sshd.
-type session struct {
-	tcp  net.Conn
-	done chan struct{}
-	once sync.Once
-}
-
-// teardown снимает сессию (идемпотентно): закрывает TCP и done-канал.
-func (s *session) teardown() {
-	s.once.Do(func() {
-		close(s.done)
-		s.tcp.Close()
-	})
-}
-
 func main() {
 	relay := flag.String("relay", envOr("RELAY_URL", "http://127.0.0.1:8787"),
 		"URL релея (http(s):// или ws(s)://)")
 	tunnel := flag.String("tunnel", envOr("TUNNEL_ID", ""), "id туннеля")
-	token := flag.String("token", envOr("RELAY_TOKEN", ""), "токен авторизации")
+	token := flag.String("token", envOr("RELAY_TOKEN", ""), "токен туннеля (готовый)")
+	master := flag.String("master", envOr("SSH_BRIDGE_MASTER", ""),
+		"мастер-токен: токен туннеля будет выведен из него (HMAC)")
 	target := flag.String("target", envOr("SSHD_TARGET", "127.0.0.1:22"),
 		"адрес sshd, куда дозваниваться")
 	flag.Parse()
 
-	if *tunnel == "" || *token == "" {
-		log.Fatal("нужны -tunnel и -token (или переменные TUNNEL_ID / RELAY_TOKEN)")
+	if *tunnel == "" {
+		log.Fatal("нужен -tunnel (или TUNNEL_ID)")
+	}
+	tok, err := relayclient.ResolveToken(*token, *master, *tunnel)
+	if err != nil {
+		log.Fatalf("agent: %v", err)
 	}
 
 	log.Printf("agent: relay=%s tunnel=%s target=%s", *relay, *tunnel, *target)
 
-	backoff := time.Second
-	for {
+	for attempt := 0; ; attempt++ {
 		start := time.Now()
-		served, err := runOnce(*relay, *tunnel, *token, *target)
+		served, err := runOnce(*relay, *tunnel, tok, *target)
 		if err != nil {
 			log.Printf("agent: %v", err)
 		}
-
-		// Быстрый переподключ после отработанной сессии, экспоненциальный
-		// backoff — после ошибок (реконнект-логика, фаза 4 упрощённо).
-		var wait time.Duration
+		// После отработанной сессии — почти сразу; иначе экспоненциальный backoff.
 		if served || time.Since(start) > 30*time.Second {
-			wait = 500 * time.Millisecond
-			backoff = time.Second
-		} else {
-			wait = backoff
-			if backoff < 30*time.Second {
-				backoff *= 2
-			}
+			attempt = 0
 		}
-		log.Printf("agent: переподключение через %s", wait)
-		time.Sleep(wait)
+		d := reconnect.Delay(attempt)
+		log.Printf("agent: переподключение через %s", d)
+		time.Sleep(d)
 	}
 }
 
-// runOnce — одно WS-подключение к релей. Возвращает served=true,
-// если за время подключения была успешная сессия (paired).
+// runOnce — одно WS-подключение: handshake → wait paired → yamux-сервер,
+// пока сессия жива. served=true, если пара была достигнута.
 func runOnce(relay, tunnel, token, target string) (bool, error) {
 	c, err := relayclient.Dial(relay, tunnel, token, protocol.RoleAgent)
 	if err != nil {
 		return false, err
 	}
-	defer c.Close(protocol.CloseNormal, "agent stopping")
+	defer c.Close(protocol.CloseNormal, "agent: reconnecting")
 
-	var (
-		mu      sync.Mutex
-		sess    *session
-		served  bool
-		setSess = func(s *session) {
-			mu.Lock()
-			sess = s
-			mu.Unlock()
-		}
-		getSess = func() *session {
-			mu.Lock()
-			defer mu.Unlock()
-			return sess
-		}
-	)
-	// Снимаем активную сессию при выходе.
-	defer func() {
-		if s := getSess(); s != nil {
-			s.teardown()
-		}
-	}()
-
+	// Ждём пару: первый bridge может подключиться в любой момент — без таймаута.
 	for {
 		mt, data, err := c.Read()
 		if err != nil {
-			code, isClose := relayclient.CloseCode(err)
-			if isClose {
-				return served, &closeErr{code: code, err: err}
-			}
-			return served, err
+			return false, err
 		}
-
-		if mt == websocket.MessageText {
-			ctrl, perr := protocol.ParseControl(data)
-			if perr != nil {
-				return served, perr
-			}
-			switch {
-			case ctrl.IsEvent("paired"):
-				// Сессия начинается: дозваниваемся до sshd.
-				if old := getSess(); old != nil {
-					old.teardown()
-				}
-				conn, derr := net.DialTimeout("tcp", target, 5*time.Second)
-				if derr != nil {
-					// Не смогли достучаться до sshd — закрываем WS,
-					// чтобы релей передал peer_closed bridge'у.
-					return served, derr
-				}
-				s := &session{tcp: conn, done: make(chan struct{})}
-				setSess(s)
-				served = true
-				log.Printf("agent: сессия открыта → %s", target)
-				go copyTCPtoWS(s, c)
-
-			case ctrl.IsEvent("peer_closed"):
-				if s := getSess(); s != nil {
-					log.Printf("agent: сессия закрыта (peer closed)")
-					s.teardown()
-					setSess(nil)
-				}
-
-			case ctrl.Pong:
-				// heartbeat-ответ (фаза 4) — пока игнорируем
-			}
-			continue
+		if mt != websocket.MessageText {
+			return false, &protoErr{"текстовый кадр ожидается до paired"}
 		}
-
-		// Бинарный кадр — данные SSH, пишем в tcp-сессию.
-		s := getSess()
-		if s == nil {
-			return served, &protoErr{"бинарный кадр без активной сессии"}
+		ctrl, perr := protocol.ParseControl(data)
+		if perr != nil {
+			return false, perr
 		}
-		if _, werr := s.tcp.Write(data); werr != nil {
-			// sshd оборвал соединение: снимаем сессию и закрываем WS,
-			// чтобы bridge получил peer_closed и закрыл локальный TCP.
-			s.teardown()
-			setSess(nil)
-			return served, werr
+		if ctrl.IsEvent("paired") {
+			break
 		}
+		// peer_closed до paired — просто ждём следующего события
 	}
-}
 
-// copyTCPtoWS читает из TCP-сессии и шлёт бинарные кадры в релей.
-func copyTCPtoWS(s *session, c *relayclient.Client) {
-	buf := make([]byte, 32*1024)
-	for {
-		n, err := s.tcp.Read(buf)
-		if n > 0 {
-			if werr := c.WriteData(buf[:n]); werr != nil {
-				// WS не пишется — соединение с релеем мертво.
-				s.teardown()
-				c.Close(protocol.CloseNormal, "ws write failed")
+	transport := wstransport.New(c)
+	mux, err := yamux.Server(transport, wstransport.YamuxConfig())
+	if err != nil {
+		return true, err
+	}
+	defer mux.Close()
+
+	log.Printf("agent: туннель готов, жду SSH-потоков (yamux)")
+
+	// Приём потоков: каждый поток = одна SSH-сессия до sshd.
+	acceptDone := make(chan error, 1)
+	go func() {
+		for {
+			stream, err := mux.Accept()
+			if err != nil {
+				acceptDone <- err
 				return
 			}
+			go handleStream(stream, target)
 		}
-		if err != nil {
-			select {
-			case <-s.done:
-				// Сессию сняли извне (peer_closed) — выходим молча,
-				// WS остаётся открытым для следующей сессии.
-				return
-			default:
-			}
-			// sshd оборвал — сообщаем пиру через закрытие WS.
-			s.teardown()
-			c.Close(protocol.CloseNormal, "target closed")
-			return
-		}
+	}()
+
+	err = <-acceptDone
+	return true, err
+}
+
+// handleStream — одна SSH-сессия: дозвон до sshd + двунаправленное копирование.
+func handleStream(stream net.Conn, target string) {
+	defer stream.Close()
+
+	conn, err := net.DialTimeout("tcp", target, 5*time.Second)
+	if err != nil {
+		// sshd недоступен — просто закрываем поток, bridge покажет EOF своему ssh
+		log.Printf("agent: sshd %s недоступен: %v", target, err)
+		return
 	}
-}
+	defer conn.Close()
+	log.Printf("agent: SSH-сессия открыта → %s", target)
+	defer log.Printf("agent: SSH-сессия закрыта (%s)", target)
 
-// closeErr — ошибка закрытия WebSocket с кодом (для логов).
-type closeErr struct {
-	code int
-	err  error
+	done := make(chan struct{}, 2)
+	go func() {
+		io.Copy(conn, stream)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.Copy(stream, conn)
+		done <- struct{}{}
+	}()
+	<-done // одна сторона оборвалась — defer закроет обе
 }
-
-func (e *closeErr) Error() string {
-	return "ws closed: " + e.err.Error()
-}
-func (e *closeErr) Unwrap() error { return e.err }
 
 // protoErr — нарушение протокола релея.
 type protoErr struct{ msg string }

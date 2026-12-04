@@ -1,11 +1,15 @@
 import type { Env } from "./env";
-import { tokenValid } from "./auth";
+import { expectedToken, tokenValid } from "./auth";
 
 type Role = "agent" | "client";
 
-/** Состояние одного WebSocket, хранится в attachment (переживает hibernation) */
+/**
+ * Состояние одного WebSocket — хранится в attachment (переживает hibernation).
+ * tid — tunnel id, записывается при upgrade; остальное — при hello.
+ */
 interface SockState {
-  authed: boolean;
+  tid?: string;
+  authed?: boolean;
   role?: Role;
   paired?: boolean;
   /** сокет закрывается (kick/replaced) — не участвовать в pairing/forwarding */
@@ -14,11 +18,14 @@ interface SockState {
 
 /**
  * Протокол (текстовые кадры = JSON, бинарные = данные SSH):
- *   C→S  {"v":1,"role":"agent"|"client","token":"..."}   — hello
+ *   C→S  {"v":1,"role":"agent"|"client","token":"..."}   — hello (token = HMAC-туннеля)
  *   S→C  {"v":1,"ok":true} | {"v":1,"ok":false,"error":"..."}
  *   S→C  {"v":1,"event":"paired"}                         — оба авторизованы, сессия готова
  *   S→C  {"v":1,"event":"peer_closed"}                    — противоположный конец отключился
  *   C→S  {"v":1,"ping":true}  →  S→C {"v":1,"pong":true}
+ *
+ * Фазы 3–4: role повторного подключения вытесняет старый сокет (takeover)
+ * симметрично для agent и client — busy больше нет, одна активная пара.
  */
 function send(ws: WebSocket, obj: unknown): void {
   try {
@@ -59,6 +66,13 @@ export class Tunnel {
     }
     // hibernation API: сокет переживает выгрузку DO из памяти
     this.state.acceptWebSocket(server);
+    // tunnel id — из заголовка Worker'а; нужен для HMAC-проверки при hello
+    const tid = req.headers.get("x-tunnel-id") ?? undefined;
+    try {
+      server.serializeAttachment({ tid } satisfies SockState);
+    } catch {
+      /* сокет уже закрыт */
+    }
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -71,7 +85,7 @@ export class Tunnel {
         closeSock(ws, 4400, "hello must be a text frame");
         return;
       }
-      this.handleHello(ws, message);
+      await this.handleHello(ws, st, message);
       return;
     }
 
@@ -132,7 +146,13 @@ export class Tunnel {
     }
   }
 
-  private handleHello(ws: WebSocket, raw: string): void {
+  private async handleHello(ws: WebSocket, st: SockState | undefined, raw: string): Promise<void> {
+    const tid = st?.tid;
+    if (!tid) {
+      closeSock(ws, 4400, "missing tunnel id", { v: 1, ok: false, error: "protocol" });
+      return;
+    }
+
     let msg: { role?: unknown; token?: unknown };
     try {
       msg = JSON.parse(raw);
@@ -146,35 +166,23 @@ export class Tunnel {
       closeSock(ws, 4400, "bad role", { v: 1, ok: false, error: "bad role" });
       return;
     }
-    if (!tokenValid(msg.token, this.env.AUTH_TOKEN)) {
+
+    // Фаза 2: токен туннеля = HMAC-SHA256(мастер, tid), сверяем в постоянное время
+    const want = await expectedToken(this.env.AUTH_TOKEN, tid);
+    if (!tokenValid(msg.token, want)) {
       closeSock(ws, 4401, "bad token", { v: 1, ok: false, error: "bad token" });
       return;
     }
 
-    const others = this.state
-      .getWebSockets()
-      .filter((s) => s !== ws)
-      .map((s) => ({ s, st: this.st(s) }))
-      .filter((x): x is { s: WebSocket; st: SockState } => !!x.st && x.st.authed === true);
-
-    if (role === "client") {
-      // активная сессия занята — второй ssh не пускаем
-      if (others.some((x) => x.st.role === "client" && x.st.paired && !x.st.closing)) {
-        closeSock(ws, 4409, "busy", { v: 1, ok: false, error: "busy" });
-        return;
-      }
-      // недавний (не paired) клиент-призрак — заменяем
-      for (const x of others) {
-        if (x.st.role === "client") this.kick(x.s);
-      }
-    } else {
-      // повторное подключение агента (реконнект) — старый сокет вытесняется
-      for (const x of others) {
-        if (x.st.role === "agent") this.kick(x.s);
-      }
+    // Takeover: повторное подключение того же role вытесняет старый сокет
+    // (реконнект агента/bridge, зомби-соединения). Симметрично для обоих.
+    for (const s of this.state.getWebSockets()) {
+      if (s === ws) continue;
+      const o = this.st(s);
+      if (o && o.authed && !o.closing && o.role === role) this.kick(s);
     }
 
-    this.setSt(ws, { authed: true, role });
+    this.setSt(ws, { ...st, authed: true, role });
     send(ws, { v: 1, ok: true });
     this.evaluatePairing();
   }
@@ -210,20 +218,28 @@ export class Tunnel {
     return undefined;
   }
 
-  /** Сокет ушёл: если сессия была активна — сообщаем пиру и сбрасываем paired */
+  /**
+   * Сокет ушёл: сообщаем пиру peer_closed, сбрасываем paired.
+   * Затем evaluatePairing — если пир уже заменён новым сокетом
+   * (takeover-гонка: kick завершается ПОСЛЕ hello нового клиента),
+   * новая пара успевает склеиться.
+   */
   private onLeave(ws: WebSocket): void {
     const st = this.st(ws);
-    if (!st || !st.authed || !st.paired) return;
-
-    const want: Role = st.role === "agent" ? "client" : "agent";
-    for (const s of this.state.getWebSockets()) {
-      if (s === ws) continue;
-      const o = this.st(s);
-      if (!o || !o.authed || o.role !== want) continue;
-      send(s, { v: 1, event: "peer_closed" });
-      this.setSt(s, { ...o, paired: false });
+    if (st && st.authed) {
+      const want: Role = st.role === "agent" ? "client" : "agent";
+      if (st.paired) {
+        for (const s of this.state.getWebSockets()) {
+          if (s === ws) continue;
+          const o = this.st(s);
+          if (!o || !o.authed || o.closing || o.role !== want) continue;
+          send(s, { v: 1, event: "peer_closed" });
+          this.setSt(s, { ...o, paired: false });
+        }
+      }
+      this.setSt(ws, { ...st, paired: false });
     }
-    this.setSt(ws, { ...st, paired: false });
+    this.evaluatePairing();
   }
 
   private kick(ws: WebSocket): void {

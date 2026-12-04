@@ -4,6 +4,9 @@ package relayclient
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -138,4 +141,26 @@ func CloseCode(err error) (int, bool) {
 		return int(ce.Code), true
 	}
 	return 0, false
+}
+
+// DeriveToken — фаза 2: токен туннеля = HMAC-SHA256(мастер, tunnel_id) в hex.
+// Тот же вывод делает релей (relay/src/auth.ts → expectedToken).
+func DeriveToken(master, tunnel string) string {
+	mac := hmac.New(sha256.New, []byte(master))
+	mac.Write([]byte(tunnel))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ResolveToken выбирает токен: -master (выводит per-tunnel) либо -token as-is.
+func ResolveToken(token, master, tunnel string) (string, error) {
+	if master != "" {
+		if tunnel == "" {
+			return "", errors.New("для -master нужен -tunnel")
+		}
+		return DeriveToken(master, tunnel), nil
+	}
+	if token != "" {
+		return token, nil
+	}
+	return "", errors.New("нужен -token (готовый токен туннеля) или -master (мастер-токен)")
 }

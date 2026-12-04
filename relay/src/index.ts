@@ -9,6 +9,8 @@ import type { Env } from "./env";
  *   WS   /t/<id>     — WebSocket-туннель; id (8..64 символа [A-Za-z0-9_-])
  *                     определяет Durable Object Tunnel (idFromName → глобально
  *                     один и тот же инстанс, независимо от colo).
+ *                     DO получает id через заголовок x-tunnel-id (нужен
+ *                     для вывода HMAC-токена туннеля при hello).
  */
 const TUNNEL_PATH = /^\/t\/([A-Za-z0-9_-]{8,64})$/;
 
@@ -35,6 +37,10 @@ export default {
 
     const tunnelId = m[1]!;
     const stub = env.TUNNEL.get(env.TUNNEL.idFromName(tunnelId));
-    return stub.fetch(req);
+
+    // DO не знает собственное имя — пробрасываем id заголовком.
+    const headers = new Headers(req.headers);
+    headers.set("x-tunnel-id", tunnelId);
+    return stub.fetch(new Request(req, { headers }));
   },
 } satisfies ExportedHandler<Env>;

@@ -17,3 +17,32 @@ export function tokenValid(provided: unknown, expected: string): boolean {
   }
   return diff === 0;
 }
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+/**
+ * Фаза 2: токен конкретного туннеля = HMAC-SHA256(мастер-токен, tunnel_id) в hex.
+ * Релей знает только мастер-токен (Worker secret) и выводит ожидаемый токен
+ * для любого туннеля без хранилища. Клиенты вычисляют то же самое локально
+ * (см. Go: relayclient.DeriveToken), либо получают готовый per-tunnel токен.
+ * Утечка токена одного туннеля не открывает остальные.
+ */
+export async function expectedToken(master: string, tunnelId: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(master),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign(
+    "HMAC",
+    key,
+    new TextEncoder().encode(tunnelId),
+  );
+  return bytesToHex(new Uint8Array(mac));
+}
