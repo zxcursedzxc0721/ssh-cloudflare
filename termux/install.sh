@@ -29,6 +29,14 @@ for f in agent bridge tokentool start.sh; do
     chmod +x "$dst/$f"
 done
 
+# PIE-фолбэк (GOOS=android): есть не во всех пакетах (только arm64).
+for f in agent-pie bridge-pie; do
+    if [ -f "$src/$f" ]; then
+        cp -f "$src/$f" "$dst/$f"
+        chmod +x "$dst/$f"
+    fi
+done
+
 if [ ! -f "$dst/config.env" ]; then
     cat > "$dst/config.env" <<'EOF'
 # Адрес релея (Cloudflare Worker)

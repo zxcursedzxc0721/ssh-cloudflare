@@ -40,6 +40,19 @@ foreach ($cmd in @("agent", "bridge", "tokentool")) {
 Build-Target -Goos "linux" -Goarch "arm64" -Dir "bin/termux-arm64"
 Build-Target -Goos "linux" -Goarch "arm" -Goarm "7" -Dir "bin/termux-arm"
 
+# 2b. Fallback: GOOS=android -buildmode=pie (PIE + /system/bin/linker64).
+#     For devices that reject non-PIE executables. arm64 only: android/arm
+#     PIE needs external (cgo) linking and fails with CGO_ENABLED=0.
+$env:GOOS = "android"; $env:GOARCH = "arm64"; $env:CGO_ENABLED = "0"
+Remove-Item env:GOARM -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path "bin/android-arm64" | Out-Null
+foreach ($cmd in @("agent", "bridge")) {
+    $out = "bin/android-arm64/$cmd-pie"
+    Write-Host "=> android/arm64 (PIE) -> $out"
+    go build -buildmode=pie -trimpath -ldflags "-s -w" -o $out "./cmd/$cmd"
+    if ($LASTEXITCODE -ne 0) { throw "build failed: $cmd (android/arm64 pie)" }
+}
+
 # Restore environment.
 Remove-Item env:GOOS -ErrorAction SilentlyContinue
 Remove-Item env:GOARCH -ErrorAction SilentlyContinue
@@ -73,6 +86,12 @@ foreach ($t in @(
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     foreach ($f in @("agent", "bridge", "tokentool")) {
         Copy-Item "$($t.Src)/$f" "$stage/$f"
+    }
+    # PIE fallback exists for arm64 only (android/arm needs cgo).
+    if ($t.Arch -eq "arm64") {
+        foreach ($f in @("agent-pie", "bridge-pie")) {
+            Copy-Item "bin/android-arm64/$f" "$stage/$f"
+        }
     }
     foreach ($f in @("install.sh", "start.sh", "README.txt")) {
         Copy-Item "termux/$f" "$stage/$f"
