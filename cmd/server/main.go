@@ -1,16 +1,13 @@
-// agent — запускается на домашнем ПК (без белого IP), фазы 3–4.
+// server — запускается на домашнем ПК, к которому подключаются по SSH.
 //
-// Держит постоянное WebSocket-подключение к релей; после события "paired"
+// Держит постоянное WebSocket-подключение к релею; после события "paired"
 // поднимает yamux-сервер поверх WS. Каждый входящий yamux-поток — отдельная
-// SSH-сессия: агент дозванивается до локального sshd и копирует байты.
+// SSH-сессия: сервер дозванивается до локального sshd и копирует байты.
 // Несколько параллельных ssh/scp идут через одно WS-соединение.
 //
-// При старте агент либо генерирует временный session key (по умолчанию),
-// либо берёт его из -session-key / SESSION_KEY. Ключ регистрируется на релее
-// и живёт только пока агент подключён; bridge использует тот же ключ.
-//
-// При обрыве WS (дренаж CF, сеть) — переподключение с backoff+джиттером;
-// новое подключение вытесняет старый сокет на релей (takeover).
+// Один ключ (-key, 64 hex) задаёт и tunnel_id, и секрет. Тот же ключ
+// передаётся клиенту. При обрыве WS — переподключение с backoff+джиттером;
+// новое подключение вытесняет старый сокет на релее (takeover).
 package main
 
 import (
@@ -27,7 +24,7 @@ import (
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/protocol"
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/reconnect"
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/relayclient"
-	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/sessionkey"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/tunnelkey"
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/wstransport"
 )
 
@@ -38,82 +35,53 @@ func envOr(key, def string) string {
 	return def
 }
 
-const relayPingInterval = 20 * time.Second
-
 func main() {
 	relay := flag.String("relay", envOr("RELAY_URL", "http://127.0.0.1:8787"),
 		"URL релея (http(s):// или ws(s)://)")
-	tunnel := flag.String("tunnel", envOr("TUNNEL_ID", ""), "id туннеля")
-	token := flag.String("token", envOr("RELAY_TOKEN", ""), "owner-токен туннеля (готовый)")
-	master := flag.String("master", envOr("SSH_BRIDGE_MASTER", ""),
-		"owner-секрет: owner-токен будет выведен из него (HMAC)")
-	sessionKeyFlag := flag.String("session-key", envOr("SESSION_KEY", "auto"),
-		"временный ключ: auto | ask | off | значение (мин. 12 символов)")
+	keyFlag := flag.String("key", envOr("SSH_BRIDGE_KEY", ""),
+		"общий ключ, 64 hex-символа (тот же на клиенте)")
 	target := flag.String("target", envOr("SSHD_TARGET", "127.0.0.1:22"),
 		"адрес sshd, куда дозваниваться")
 	flag.Parse()
 
-	if *tunnel == "" {
-		log.Fatal("нужен -tunnel (или TUNNEL_ID)")
-	}
-	if !relayclient.ValidTunnelID(*tunnel) {
-		log.Fatal("tunnel id: нужно 8..64 символа [A-Za-z0-9_-]")
-	}
-
-	ownerTok, err := relayclient.ResolveToken(*token, *master, *tunnel)
+	key, err := tunnelkey.Normalize(*keyFlag)
 	if err != nil {
-		log.Fatalf("agent: %v", err)
+		log.Fatalf("server: %v", err)
 	}
-
-	sessionKey, err := sessionkey.Resolve(*sessionKeyFlag, true)
+	tunnel, err := tunnelkey.TunnelID(key)
 	if err != nil {
-		log.Fatalf("agent: %v", err)
-	}
-	sessionTok := ""
-	if sessionKey != "" {
-		sessionTok = sessionkey.DeriveToken(sessionKey, *tunnel)
-		log.Printf("agent: session key: %s", sessionKey)
-		log.Printf("agent: на клиенте: -tunnel %s -session-key %s", *tunnel, sessionKey)
-	} else {
-		log.Printf("agent: session key выключен, работаю в legacy-режиме")
+		log.Fatalf("server: %v", err)
 	}
 
-	log.Printf("agent: relay=%s tunnel=%s target=%s", *relay, *tunnel, *target)
+	log.Printf("server: relay=%s tunnel=%s target=%s", *relay, tunnel, *target)
+	log.Printf("server: на клиенте: -key <тот же ключ>")
 
 	for attempt := 0; ; attempt++ {
 		start := time.Now()
-		served, err := runOnce(*relay, *tunnel, ownerTok, sessionTok, *target)
+		served, err := runOnce(*relay, tunnel, key, *target)
 		if err != nil {
-			log.Printf("agent: %v", err)
+			log.Printf("server: %v", err)
 		}
 		// После отработанной сессии — почти сразу; иначе экспоненциальный backoff.
 		if served || time.Since(start) > 30*time.Second {
 			attempt = 0
 		}
 		d := reconnect.Delay(attempt)
-		log.Printf("agent: переподключение через %s", d)
+		log.Printf("server: переподключение через %s", d)
 		time.Sleep(d)
 	}
 }
 
 // runOnce — одно WS-подключение: handshake → wait paired → yamux-сервер,
 // пока сессия жива. served=true, если пара была достигнута.
-func runOnce(relay, tunnel, ownerToken, sessionToken, target string) (bool, error) {
-	c, err := relayclient.Dial(relay, tunnel, ownerToken, sessionToken, protocol.RoleAgent)
+func runOnce(relay, tunnel, key, target string) (bool, error) {
+	c, err := relayclient.Dial(relay, tunnel, key, protocol.RoleServer)
 	if err != nil {
 		return false, err
 	}
-	defer c.Close(protocol.CloseNormal, "agent: reconnecting")
+	defer c.Close(protocol.CloseNormal, "server: reconnecting")
 
-	// Продлеваем TTL сессионной регистрации на релее. Пинги идут и до paired,
-	// и во время yamux-сессии; wstransport/цикл ожидания игнорируют pong.
-	if sessionToken != "" {
-		stop := make(chan struct{})
-		defer close(stop)
-		go relayPingLoop(c, stop)
-	}
-
-	// Ждём пару: первый bridge может подключиться в любой момент — без таймаута.
+	// Ждём пару: первый клиент может подключиться в любой момент — без таймаута.
 	for {
 		mt, data, err := c.Read()
 		if err != nil {
@@ -139,7 +107,7 @@ func runOnce(relay, tunnel, ownerToken, sessionToken, target string) (bool, erro
 	}
 	defer mux.Close()
 
-	log.Printf("agent: туннель готов, жду SSH-потоков (yamux)")
+	log.Printf("server: туннель готов, жду SSH-потоков (yamux)")
 
 	// Приём потоков: каждый поток = одна SSH-сессия до sshd.
 	acceptDone := make(chan error, 1)
@@ -158,34 +126,19 @@ func runOnce(relay, tunnel, ownerToken, sessionToken, target string) (bool, erro
 	return true, err
 }
 
-func relayPingLoop(c *relayclient.Client, stop <-chan struct{}) {
-	t := time.NewTicker(relayPingInterval)
-	defer t.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-t.C:
-			if err := c.WriteJSON(protocol.Control{V: protocol.Version, Ping: true}); err != nil {
-				return
-			}
-		}
-	}
-}
-
 // handleStream — одна SSH-сессия: дозвон до sshd + двунаправленное копирование.
 func handleStream(stream net.Conn, target string) {
 	defer stream.Close()
 
 	conn, err := net.DialTimeout("tcp", target, 5*time.Second)
 	if err != nil {
-		// sshd недоступен — просто закрываем поток, bridge покажет EOF своему ssh
-		log.Printf("agent: sshd %s недоступен: %v", target, err)
+		// sshd недоступен — просто закрываем поток, клиент покажет EOF своему ssh
+		log.Printf("server: sshd %s недоступен: %v", target, err)
 		return
 	}
 	defer conn.Close()
-	log.Printf("agent: SSH-сессия открыта → %s", target)
-	defer log.Printf("agent: SSH-сессия закрыта (%s)", target)
+	log.Printf("server: SSH-сессия открыта → %s", target)
+	defer log.Printf("server: SSH-сессия закрыта (%s)", target)
 
 	// Half-close: когда один поток данных закончился, сообщаем об этом
 	// противоположной стороне (FIN/CloseWrite), но продолжаем читать ответ.

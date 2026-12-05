@@ -15,7 +15,7 @@ case "$m" in
     *) want=0 ;;
 esac
 if [ "$want" != 0 ] && command -v od >/dev/null 2>&1; then
-    set -- $(od -An -t u1 -j 18 -N 2 "$src/bridge")
+    set -- $(od -An -t u1 -j 18 -N 2 "$src/client")
     got=$(($1 + 256 * $2))
     if [ "$got" != "$want" ]; then
         echo "Ошибка: неверная архитектура: телефон $m, бинарник e_machine=$got." >&2
@@ -25,13 +25,13 @@ if [ "$want" != 0 ] && command -v od >/dev/null 2>&1; then
 fi
 
 mkdir -p "$dst"
-for f in agent bridge tokentool start.sh; do
+for f in server client start.sh; do
     cp -f "$src/$f" "$dst/$f"
     chmod +x "$dst/$f"
 done
 
 # PIE-фолбэк (GOOS=android) для устройств, которые не запускают обычный ELF.
-for f in agent-pie bridge-pie; do
+for f in server-pie client-pie; do
     if [ -f "$src/$f" ]; then
         cp -f "$src/$f" "$dst/$f"
         chmod +x "$dst/$f"
@@ -42,19 +42,17 @@ if [ ! -f "$dst/config.env" ]; then
     cat > "$dst/config.env" <<'EOF'
 # URL релея (Cloudflare Worker), например https://ssh-bridge-relay.<account>.workers.dev
 RELAY_URL=
-# id туннеля: 8-64 символа [A-Za-z0-9_-]
-TUNNEL_ID=
-# Временный ключ, который печатает agent при запуске.
-SESSION_KEY=
-# Только для старого legacy-режима (agent запущен с -session-key off).
-SSH_BRIDGE_MASTER=
+# Один общий ключ: 64 hex-символа. Тот же ключ на домашнем ПК.
+SSH_BRIDGE_KEY=
+# Локальный адрес для ssh -p 2222 ...
+LISTEN_ADDR=127.0.0.1:2222
 EOF
     chmod 600 "$dst/config.env"
-    echo "Создан конфиг: $dst/config.env — заполните RELAY_URL, TUNNEL_ID и SESSION_KEY"
+    echo "Создан конфиг: $dst/config.env — заполните RELAY_URL и SSH_BRIDGE_KEY"
 fi
 
 echo "Установлено в $dst"
 echo "Дальше:"
-echo "  1. nano $dst/config.env   # RELAY_URL, TUNNEL_ID, SESSION_KEY"
-echo "  2. sh $dst/start.sh       # запустить мост"
+echo "  1. nano $dst/config.env   # RELAY_URL, SSH_BRIDGE_KEY"
+echo "  2. sh $dst/start.sh       # запустить клиент"
 echo "  3. ssh -p 2222 <user>@127.0.0.1"

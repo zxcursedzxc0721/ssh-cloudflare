@@ -8,25 +8,30 @@ with a description, reproduction steps, and affected version.
 
 ## Secret model
 
-- `AUTH_TOKEN` is the long-lived owner secret. It is stored as a Cloudflare
-  Worker secret and is needed only by the relay and by `agent`.
-- The relay derives an owner token per tunnel:
-  `HMAC-SHA256(AUTH_TOKEN, tunnel_id)`. A leaked per-tunnel token does not reveal
-  the owner secret or tokens of other tunnels.
-- The new agent mode creates a temporary session key. `bridge` receives only
-  this key; it never needs the owner secret.
-- The relay stores `SHA-256(session_token)`, not the session key itself, and
-  deletes the record when the agent disconnects or stops sending heartbeats
-  (TTL 90 seconds, heartbeat every 20 seconds).
-- Without `AUTH_TOKEN` the relay fails closed: `/health` returns 503 and
-  WebSocket hello is closed with code 1011.
+- There is exactly one secret: `-key`, 64 hex characters (32 random bytes).
+  The same key is configured on `server` and `client`.
+- `tunnel_id` is derived from the key:
+  `hex(SHA-256("ssh-bridge:tunnel:v2:" + key))[:32]`. The relay checks that the
+  key in `hello` produces the `tunnel_id` from the WebSocket URL.
+- The relay does not store keys or sessions. It receives the key in the `hello`
+  frame over WSS (TLS) and uses it only to verify the tunnel id while the
+  connection is open.
+- Because the key is the only credential, anyone who knows it can connect to
+  that tunnel as `server` or `client`. Treat it like an SSH private key.
+- The relay is intentionally open: anyone can create their own tunnel with
+  their own key. Per-tunnel socket/frame limits and a hello timeout reduce
+  accidental overload; they are not a substitute for a private relay if you
+  need to restrict who can use it.
+- If a key leaks, generate a new one. The old tunnel id stops being used and
+  the old key cannot reach the new tunnel.
 
 ## Recommendations
 
-- Run `bridge` on `127.0.0.1`, not on `0.0.0.0`.
+- Run `client` on `127.0.0.1`, not on `0.0.0.0`.
 - Prefer SSH key authentication and disable password authentication on the
   target machine.
-- Keep `relay/.dev.vars`, `config.env`, and shell history containing secrets
-  out of version control.
-- Rotate `AUTH_TOKEN` if it may have leaked. Existing session keys stop working
-  when the relay is redeployed with a new owner secret.
+- Keep keys out of shell history and process lists where possible: use the
+  `SSH_BRIDGE_KEY` environment variable or `termux/config.env` with mode 600.
+- Do not commit `config.env`, `.dev.vars`, or command lines containing `-key`.
+- Use a trusted relay (your own Cloudflare Worker). The relay terminates TLS
+  and can see the key in the hello frame.

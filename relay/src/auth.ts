@@ -1,21 +1,19 @@
 /**
- * Проверка токена в постоянное время (защита от timing-атак).
- * provided и expected сравниваются побайтово, длина тоже входит в проверку.
+ * Единственный ключ ssh-bridge: 64 hex-символа (32 байта).
+ *
+ * Из ключа выводится tunnel_id — первые 32 hex-символа SHA-256 от
+ * "ssh-bridge:tunnel:v2:" + key. Тот же алгоритм в Go (internal/tunnelkey)
+ * и Python (python/ssh_bridge.py). Релей не хранит ключи: он получает ключ
+ * в hello по WSS и проверяет, что он соответствует tunnel_id из URL.
  */
-export function tokenValid(provided: unknown, expected: string): boolean {
-  if (typeof provided !== "string" || provided.length === 0) return false;
-  if (expected.length === 0) return false;
+export const KEY_RE = /^[0-9a-fA-F]{64}$/;
 
-  const a = new TextEncoder().encode(provided);
-  const b = new TextEncoder().encode(expected);
+const DOMAIN = "ssh-bridge:tunnel:v2:";
 
-  // XOR всех байт + длины: результат 0 только при полном совпадении
-  let diff = a.length ^ b.length;
-  const n = Math.max(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    diff |= (a[i] ?? 0) ^ (b[i] ?? 0);
-  }
-  return diff === 0;
+export function normalizeKey(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const key = value.trim().toLowerCase();
+  return KEY_RE.test(key) ? key : undefined;
 }
 
 function bytesToHex(bytes: Uint8Array): string {
@@ -24,35 +22,9 @@ function bytesToHex(bytes: Uint8Array): string {
   return out;
 }
 
-/**
- * Токен владельца туннеля = HMAC-SHA256(мастер-токен, tunnel_id) в hex.
- * Релей знает только мастер-токен (Worker secret) и выводит ожидаемый токен
- * для любого туннеля без хранилища. Агент вычисляет то же самое локально.
- *
- * Если мастер-токен не задан, возвращается пустая строка. Вызывающий код
- * обязан трактовать это как ошибку конфигурации (fail closed), а не как
- * «любой токен подходит».
- */
-export async function expectedToken(master: string | undefined, tunnelId: string): Promise<string> {
-  if (!master || !tunnelId) return "";
-
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(master),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const mac = await crypto.subtle.sign(
-    "HMAC",
-    key,
-    new TextEncoder().encode(tunnelId),
-  );
-  return bytesToHex(new Uint8Array(mac));
-}
-
-/** SHA-256 в hex — используется для хранения только хеша сессионного ключа. */
-export async function sha256Hex(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return bytesToHex(new Uint8Array(digest));
+/** tunnel_id = первые 16 байт SHA-256(domain + key), hex. */
+export async function tunnelIdForKey(key: string): Promise<string> {
+  const data = new TextEncoder().encode(DOMAIN + key.toLowerCase());
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return bytesToHex(new Uint8Array(digest)).slice(0, 32);
 }

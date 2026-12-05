@@ -1,10 +1,8 @@
 import type { Env } from "./env";
-import { expectedToken, sha256Hex, tokenValid } from "./auth";
+import { normalizeKey, tunnelIdForKey } from "./auth";
 
-type Role = "agent" | "client";
+type Role = "server" | "client";
 
-/** Сколько живёт регистрация сессионного ключа без heartbeat агента. */
-const SESSION_TTL_MS = 90_000;
 /** Сколько ждём hello от нового сокета, чтобы он не висел вечно. */
 const HELLO_TIMEOUT_MS = 10_000;
 /** Защита Durable Object от разрастания количества сокетов. */
@@ -23,40 +21,21 @@ interface SockState {
   paired?: boolean;
   /** сокет закрывается (kick/replaced) — не участвовать в pairing/forwarding */
   closing?: boolean;
-  /** Для session-режима: хеш сессионного токена и эпоха регистрации агента. */
-  sessionHash?: string;
-  agentEpoch?: string;
   /** Дедлайн hello для неавторизованного сокета. */
   helloDeadline?: number;
 }
 
-interface SessionRecord {
-  mode: "session" | "legacy";
-  /** SHA-256(seссионный токен), только для mode=session. */
-  hash?: string;
-  /** Уникальная эпоха текущего агента: старая сессия не удалит новую. */
-  epoch: string;
-  /** Для mode=session; для legacy не используется. */
-  expiresAt?: number;
-}
-
 /**
  * Протокол (текстовые кадры = JSON, бинарные = данные SSH):
- *   C→S  {"v":1,"role":"agent","token":"...","session":"..."} — hello агента
- *        token   = HMAC-SHA256(owner secret, tunnel_id) — подтверждение владельца
- *        session = HMAC-SHA256(session key, "session:" + tunnel_id)
- *   C→S  {"v":1,"role":"client","session":"..."}              — hello клиента
- *        либо {"v":1,"role":"client","token":"..."} для legacy-режима
- *   S→C  {"v":1,"ok":true} | {"v":1,"ok":false,"error":"..."}
- *   S→C  {"v":1,"event":"paired"}                              — пара готова
- *   S→C  {"v":1,"event":"peer_closed"}                         — пир отключился
- *   C→S  {"v":1,"ping":true}  →  S→C {"v":1,"pong":true}
+ *   C→S  {"v":2,"role":"server","key":"<64 hex>"} — hello сервера
+ *   C→S  {"v":2,"role":"client","key":"<64 hex>"} — hello клиента
+ *   S→C  {"v":2,"ok":true} | {"v":2,"ok":false,"error":"..."}
+ *   S→C  {"v":2,"event":"paired"}                 — пара готова
+ *   S→C  {"v":2,"event":"peer_closed"}            — пир отключился
+ *   C→S  {"v":2,"ping":true} → S→C {"v":2,"pong":true}
  *
- * Агент при старте регистрирует сессионный ключ; relay хранит только его хеш
- * и время жизни. Когда агент отключается, регистрация удаляется, и старый
- * ключ перестаёт работать. Legacy-режим (только token) сохранён для
- * совместимости со старыми сборками.
- *
+ * Один ключ задаёт tunnel_id и является общим секретом. Релей не хранит
+ * ключи: он проверяет, что SHA-256(domain + key) начинается с tunnel_id.
  * Takeover: повторное подключение того же role вытесняет старый сокет.
  */
 function send(ws: WebSocket, obj: unknown): void {
@@ -85,7 +64,7 @@ export class Tunnel {
     this.env = env;
   }
 
-  /** Принимает WebSocket-upgrade от агента или клиента */
+  /** Принимает WebSocket-upgrade от сервера или клиента */
   async fetch(req: Request): Promise<Response> {
     const upgrade = req.headers.get("Upgrade");
     if (!upgrade || upgrade.toLowerCase() !== "websocket") {
@@ -102,7 +81,7 @@ export class Tunnel {
     }
     // hibernation API: сокет переживает выгрузку DO из памяти
     this.state.acceptWebSocket(server);
-    // tunnel id — из заголовка Worker'а; нужен для HMAC-проверки при hello
+    // tunnel id — из заголовка Worker'а; нужен для проверки ключа при hello
     const tid = req.headers.get("x-tunnel-id") ?? undefined;
     try {
       server.serializeAttachment({
@@ -147,10 +126,7 @@ export class Tunnel {
         return;
       }
       if ((obj as { ping?: unknown }).ping === true) {
-        if (st.role === "agent" && st.sessionHash) {
-          await this.refreshSession(st);
-        }
-        send(ws, { v: 1, pong: true });
+        send(ws, { v: 2, pong: true });
         return;
       }
       closeSock(ws, 4400, "unexpected control frame");
@@ -187,10 +163,9 @@ export class Tunnel {
     void this.onLeave(ws);
   }
 
-  /** Alarm: чистит зависшие hello и просроченные сессионные ключи. */
+  /** Alarm: закрывает сокеты, которые не прислали hello. */
   async alarm(): Promise<void> {
     const now = Date.now();
-
     for (const s of this.state.getWebSockets()) {
       const st = this.st(s);
       if (!st || st.authed || st.closing) continue;
@@ -199,19 +174,6 @@ export class Tunnel {
         closeSock(s, 4400, "hello timeout");
       }
     }
-
-    const rec = await this.getSession();
-    if (rec?.mode === "session" && rec.expiresAt !== undefined && rec.expiresAt <= now) {
-      await this.state.storage.delete("session");
-      // Агент не прислал heartbeat — считаем сессию мёртвой. Клиенты получат
-      // понятную ошибку и будут ретраить, а не зависнут в ожидании пары.
-      for (const s of this.state.getWebSockets()) {
-        const st = this.st(s);
-        if (st) this.setSt(s, { ...st, closing: true });
-        closeSock(s, 4402, "session expired");
-      }
-    }
-
     await this.scheduleAlarm();
   }
 
@@ -230,18 +192,14 @@ export class Tunnel {
     }
   }
 
-  private async getSession(): Promise<SessionRecord | undefined> {
-    return await this.state.storage.get<SessionRecord>("session");
-  }
-
   private async handleHello(ws: WebSocket, st: SockState | undefined, raw: string): Promise<void> {
     const tid = st?.tid;
     if (!tid) {
-      closeSock(ws, 4400, "missing tunnel id", { v: 1, ok: false, error: "protocol" });
+      closeSock(ws, 4400, "missing tunnel id", { v: 2, ok: false, error: "protocol" });
       return;
     }
 
-    let msg: { role?: unknown; token?: unknown; session?: unknown };
+    let msg: { role?: unknown; key?: unknown };
     try {
       msg = JSON.parse(raw);
     } catch {
@@ -250,145 +208,27 @@ export class Tunnel {
     }
 
     const role = msg.role;
-    if (role !== "agent" && role !== "client") {
-      closeSock(ws, 4400, "bad role", { v: 1, ok: false, error: "bad role" });
+    if (role !== "server" && role !== "client") {
+      closeSock(ws, 4400, "bad role", { v: 2, ok: false, error: "bad role" });
       return;
     }
 
-    // Без мастер-секрета релей не должен принимать вообще ничего: иначе
-    // пустой AUTH_TOKEN означал бы «подходит любой токен».
-    if (!this.env.AUTH_TOKEN) {
-      closeSock(ws, 1011, "relay is not configured", {
-        v: 1,
+    const key = normalizeKey(msg.key);
+    if (!key) {
+      closeSock(ws, 4401, "bad key", { v: 2, ok: false, error: "bad key" });
+      return;
+    }
+    const wantTid = await tunnelIdForKey(key);
+    if (wantTid !== tid.toLowerCase()) {
+      closeSock(ws, 4401, "key does not match tunnel", {
+        v: 2,
         ok: false,
-        error: "relay not configured",
+        error: "bad key",
       });
       return;
     }
 
-    const rec = await this.getSession();
-    const session = msg.session;
-
-    if (role === "agent") {
-      // Агент всегда подтверждает владение туннелем owner-токеном. Это не
-      // даёт постороннему зарегистрировать свой session key на чужом id.
-      const wantOwner = await expectedToken(this.env.AUTH_TOKEN, tid);
-      if (!tokenValid(msg.token, wantOwner)) {
-        closeSock(ws, 4401, "bad owner token", { v: 1, ok: false, error: "bad token" });
-        return;
-      }
-
-      const epoch = crypto.randomUUID();
-
-      if (typeof session === "string" && session.length > 0) {
-        if (session.length < 32 || session.length > 512) {
-          closeSock(ws, 4400, "bad session token", { v: 1, ok: false, error: "bad session" });
-          return;
-        }
-        const hash = await sha256Hex(session);
-        await this.state.storage.put("session", {
-          mode: "session",
-          hash,
-          epoch,
-          expiresAt: Date.now() + SESSION_TTL_MS,
-        } satisfies SessionRecord);
-
-        // Новая сессия агента делает старые пары недействительными: ключ мог
-        // измениться, поэтому клиентов нужно переподключить.
-        for (const s of this.state.getWebSockets()) {
-          if (s === ws) continue;
-          const o = this.st(s);
-          if (!o || !o.authed || o.closing) continue;
-          if (o.role === "agent" || o.role === "client") this.kick(s);
-        }
-
-        this.setSt(ws, {
-          tid,
-          authed: true,
-          role,
-          agentEpoch: epoch,
-          sessionHash: hash,
-        });
-      } else {
-        // Legacy-режим: агент без сессионного ключа. Оставляем совместимость,
-        // но новый код по умолчанию так не запускается.
-        await this.state.storage.put("session", {
-          mode: "legacy",
-          epoch,
-        } satisfies SessionRecord);
-
-        for (const s of this.state.getWebSockets()) {
-          if (s === ws) continue;
-          const o = this.st(s);
-          if (!o || !o.authed || o.closing) continue;
-          if (o.role === "agent") this.kick(s);
-          // Клиент, авторизованный сессионным ключом, не должен пережить
-          // переключение туннеля в legacy-режим.
-          if (o.role === "client" && o.sessionHash) this.kick(s);
-        }
-
-        this.setSt(ws, { tid, authed: true, role, agentEpoch: epoch });
-      }
-
-      send(ws, { v: 1, ok: true });
-      await this.scheduleAlarm();
-      this.evaluatePairing();
-      return;
-    }
-
-    // ---- client ----
-    if (rec?.mode === "session") {
-      if (rec.expiresAt !== undefined && rec.expiresAt <= Date.now()) {
-        await this.state.storage.delete("session");
-        closeSock(ws, 4402, "session expired", { v: 1, ok: false, error: "agent offline" });
-        await this.scheduleAlarm();
-        return;
-      }
-      if (typeof session !== "string" || session.length === 0) {
-        closeSock(ws, 4401, "session key required", {
-          v: 1,
-          ok: false,
-          error: "session key required",
-        });
-        return;
-      }
-      const hash = await sha256Hex(session);
-      if (!tokenValid(hash, rec.hash ?? "")) {
-        closeSock(ws, 4401, "bad session key", { v: 1, ok: false, error: "bad session key" });
-        return;
-      }
-
-      for (const s of this.state.getWebSockets()) {
-        if (s === ws) continue;
-        const o = this.st(s);
-        if (o && o.authed && !o.closing && o.role === role) this.kick(s);
-      }
-
-      this.setSt(ws, { tid, authed: true, role, sessionHash: hash });
-      send(ws, { v: 1, ok: true });
-      this.evaluatePairing();
-      return;
-    }
-
-    // Клиент прислал session key, но агент ещё не зарегистрировал сессию
-    // (или работает в legacy-режиме). Owner-токен здесь не подходит: в
-    // session-режиме у клиента его нет. Отвечаем «агент офлайн», чтобы bridge
-    // повторил попытку, а не показывал неверный ключ.
-    if (typeof session === "string" && session.length > 0) {
-      const reason = rec?.mode === "legacy" ? "agent is in legacy mode" : "agent offline";
-      closeSock(ws, 4402, reason, { v: 1, ok: false, error: "agent offline" });
-      return;
-    }
-
-    // Legacy (в том числе клиент, подключившийся раньше агента). Сессионного
-    // ключа ещё нет, поэтому проверяем owner-токен как раньше. Если позже
-    // агент зарегистрирует session-режим, этот клиент будет вытеснен.
-    const wantOwner = await expectedToken(this.env.AUTH_TOKEN, tid);
-    if (!tokenValid(msg.token, wantOwner)) {
-      closeSock(ws, 4401, "bad owner token", { v: 1, ok: false, error: "bad token" });
-      return;
-    }
-
+    // Один сервер и один клиент на туннель: новый вытесняет старый.
     for (const s of this.state.getWebSockets()) {
       if (s === ws) continue;
       const o = this.st(s);
@@ -396,33 +236,34 @@ export class Tunnel {
     }
 
     this.setSt(ws, { tid, authed: true, role });
-    send(ws, { v: 1, ok: true });
+    send(ws, { v: 2, ok: true });
+    await this.scheduleAlarm();
     this.evaluatePairing();
   }
 
-  /** Если в DO есть авторизованные agent и client — объявляем сессию */
+  /** Если в DO есть авторизованные server и client — объявляем сессию. */
   private evaluatePairing(): void {
-    let agent: WebSocket | undefined;
+    let server: WebSocket | undefined;
     let client: WebSocket | undefined;
 
     for (const s of this.state.getWebSockets()) {
       const st = this.st(s);
       if (!st || !st.authed || st.closing) continue;
-      if (st.role === "agent" && !st.paired) agent = s;
+      if (st.role === "server" && !st.paired) server = s;
       if (st.role === "client" && !st.paired) client = s;
     }
-    if (!agent || !client) return;
+    if (!server || !client) return;
 
-    const ast = this.st(agent)!;
+    const sst = this.st(server)!;
     const cst = this.st(client)!;
-    this.setSt(agent, { ...ast, paired: true });
+    this.setSt(server, { ...sst, paired: true });
     this.setSt(client, { ...cst, paired: true });
-    send(agent, { v: 1, event: "paired" });
-    send(client, { v: 1, event: "paired" });
+    send(server, { v: 2, event: "paired" });
+    send(client, { v: 2, event: "paired" });
   }
 
   private peerOf(ws: WebSocket, st: SockState): WebSocket | undefined {
-    const want: Role = st.role === "agent" ? "client" : "agent";
+    const want: Role = st.role === "server" ? "client" : "server";
     for (const s of this.state.getWebSockets()) {
       if (s === ws) continue;
       const o = this.st(s);
@@ -431,48 +272,26 @@ export class Tunnel {
     return undefined;
   }
 
-  /**
-   * Сокет ушёл: сообщаем пиру peer_closed, сбрасываем paired, чистим
-   * сессионную регистрацию (только если это всё ещё «своя» эпоха агента).
-   */
+  /** Сокет ушёл: сообщаем пиру peer_closed и сбрасываем paired. */
   private async onLeave(ws: WebSocket): Promise<void> {
     const st = this.st(ws);
     if (st && st.authed) {
-      const want: Role = st.role === "agent" ? "client" : "agent";
+      const want: Role = st.role === "server" ? "client" : "server";
       if (st.paired) {
         for (const s of this.state.getWebSockets()) {
           if (s === ws) continue;
           const o = this.st(s);
           if (!o || !o.authed || o.closing || o.role !== want) continue;
-          send(s, { v: 1, event: "peer_closed" });
+          send(s, { v: 2, event: "peer_closed" });
           this.setSt(s, { ...o, paired: false });
         }
       }
       this.setSt(ws, { ...st, paired: false, closing: true });
-
-      if (st.role === "agent" && st.agentEpoch) {
-        const rec = await this.getSession();
-        // Старый агент мог быть вытеснен новым с другим ключом. Не удаляем
-        // чужую (новую) регистрацию.
-        if (rec && rec.epoch === st.agentEpoch) {
-          await this.state.storage.delete("session");
-          await this.scheduleAlarm();
-        }
-      }
     }
     this.evaluatePairing();
   }
 
-  private async refreshSession(st: SockState): Promise<void> {
-    if (!st.sessionHash) return;
-    const rec = await this.getSession();
-    if (!rec || rec.mode !== "session" || rec.hash !== st.sessionHash) return;
-    rec.expiresAt = Date.now() + SESSION_TTL_MS;
-    await this.state.storage.put("session", rec);
-    await this.scheduleAlarm();
-  }
-
-  /** Ставит alarm на ближайший дедлайн: hello или истечение session. */
+  /** Ставит alarm на ближайший дедлайн hello. */
   private async scheduleAlarm(): Promise<void> {
     let next = Infinity;
     const now = Date.now();
@@ -481,11 +300,6 @@ export class Tunnel {
       const st = this.st(s);
       if (!st || st.authed || st.closing) continue;
       if (st.helloDeadline !== undefined) next = Math.min(next, st.helloDeadline);
-    }
-
-    const rec = await this.getSession();
-    if (rec?.mode === "session" && rec.expiresAt !== undefined) {
-      next = Math.min(next, rec.expiresAt);
     }
 
     if (next === Infinity) {

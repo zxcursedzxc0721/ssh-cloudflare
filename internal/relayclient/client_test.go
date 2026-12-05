@@ -1,6 +1,12 @@
 package relayclient
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/protocol"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/tunnelkey"
+)
 
 func TestResolveURL(t *testing.T) {
 	tests := []struct {
@@ -51,27 +57,23 @@ func TestValidTunnelID(t *testing.T) {
 	}
 }
 
-func TestDeriveToken(t *testing.T) {
-	got := DeriveToken("master", "myhome01")
-	const want = "a90a47708fcc04611b7307ccadce72f2fdde984e70739b47c7b9ed1a4acd5344"
-	if got != want {
-		t.Fatalf("DeriveToken() = %q, want %q", got, want)
+func TestDialRejectsBadKeyBeforeNetwork(t *testing.T) {
+	if _, err := Dial("http://127.0.0.1:1", "myhome01", "bad", protocol.RoleServer); err == nil {
+		t.Fatal("Dial(bad key) must fail")
 	}
-	if DeriveToken("master", "other001") == got {
-		t.Fatal("DeriveToken must depend on tunnel id")
+	key := strings.Repeat("00", 32)
+	if _, err := Dial("http://127.0.0.1:1", "myhome01", key, protocol.RoleServer); err == nil {
+		t.Fatal("Dial(tunnel/key mismatch) must fail")
 	}
 }
 
-func TestResolveToken(t *testing.T) {
-	owner, err := ResolveToken("ready-token", "", "myhome01")
-	if err != nil || owner != "ready-token" {
-		t.Fatalf("ResolveToken(token) = %q, %v", owner, err)
+func TestDialKeyMatchesTunnel(t *testing.T) {
+	key := strings.Repeat("00", 32)
+	id, err := tunnelkey.TunnelID(key)
+	if err != nil {
+		t.Fatal(err)
 	}
-	owner, err = ResolveToken("", "master", "myhome01")
-	if err != nil || owner != DeriveToken("master", "myhome01") {
-		t.Fatalf("ResolveToken(master) = %q, %v", owner, err)
-	}
-	if _, err := ResolveToken("", "", "myhome01"); err == nil {
-		t.Fatal("ResolveToken() without token/master must fail")
+	if id != "bcf2837fe65e88f867e96f6f72960a2e" {
+		t.Fatalf("TunnelID = %q", id)
 	}
 }

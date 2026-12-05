@@ -1,15 +1,12 @@
-// bridge — запускается на машине, с которой подключаются по ssh, фазы 3–4.
+// client — запускается на машине, с которой подключаются по ssh.
 //
 // Слушает локальный TCP (по умолчанию 127.0.0.1:2222). Держит ОДНО
-// постоянное WS-подключение к релей и yamux-клиент поверх него: каждое
+// постоянное WS-подключение к релею и yamux-клиент поверх него: каждое
 // входящее TCP-соединение открывает yamux-поток (мультиплексирование).
 //
-// В новом режиме bridge использует только временный session key, который
-// печатает агент. Owner-секрет (мастер) на клиенте не нужен. Legacy-режим
-// с -master/-token сохранён для старых сборок.
-//
-// При обрыве WS — переподключение с backoff+джиттером; слушатель при этом
-// остаётся открытым, новые подключения ждут готовности туннеля (-wait).
+// Один ключ (-key, 64 hex) задаёт и tunnel_id, и секрет. Тот же ключ
+// указывается на сервере. При обрыве WS — переподключение с backoff+джиттером;
+// слушатель остаётся открытым, новые подключения ждут готовности туннеля (-wait).
 package main
 
 import (
@@ -27,7 +24,7 @@ import (
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/protocol"
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/reconnect"
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/relayclient"
-	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/sessionkey"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/tunnelkey"
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/wstransport"
 )
 
@@ -63,58 +60,39 @@ func (h *sessionHub) get() *yamux.Session {
 func main() {
 	relay := flag.String("relay", envOr("RELAY_URL", "http://127.0.0.1:8787"),
 		"URL релея (http(s):// или ws(s)://)")
-	tunnel := flag.String("tunnel", envOr("TUNNEL_ID", ""), "id туннеля")
-	token := flag.String("token", envOr("RELAY_TOKEN", ""), "owner-токен (только legacy)")
-	master := flag.String("master", envOr("SSH_BRIDGE_MASTER", ""),
-		"owner-секрет (только legacy; для session-режима не нужен)")
-	sessionKeyFlag := flag.String("session-key", envOr("SESSION_KEY", ""),
-		"временный ключ агента: ask | off | значение (мин. 12 символов)")
+	keyFlag := flag.String("key", envOr("SSH_BRIDGE_KEY", ""),
+		"общий ключ, 64 hex-символа (тот же на сервере)")
 	listen := flag.String("listen", envOr("LISTEN_ADDR", "127.0.0.1:2222"),
 		"адрес локального TCP-слушателя")
 	wait := flag.Duration("wait", 15*time.Second,
-		"сколько ждать готовности туннеля (paired/агент) на подключение")
+		"сколько ждать готовности туннеля (paired/сервер) на подключение")
 	flag.Parse()
 
-	if *tunnel == "" {
-		log.Fatal("нужен -tunnel (или TUNNEL_ID)")
+	key, err := tunnelkey.Normalize(*keyFlag)
+	if err != nil {
+		log.Fatalf("client: %v", err)
 	}
-	if !relayclient.ValidTunnelID(*tunnel) {
-		log.Fatal("tunnel id: нужно 8..64 символа [A-Za-z0-9_-]")
+	tunnel, err := tunnelkey.TunnelID(key)
+	if err != nil {
+		log.Fatalf("client: %v", err)
 	}
 	if *wait <= 0 {
-		log.Fatal("bridge: -wait должен быть больше нуля")
-	}
-
-	sessionKey, err := sessionkey.Resolve(*sessionKeyFlag, false)
-	if err != nil {
-		log.Fatalf("bridge: %v", err)
-	}
-
-	var ownerTok, sessionTok string
-	if sessionKey != "" {
-		sessionTok = sessionkey.DeriveToken(sessionKey, *tunnel)
-		log.Printf("bridge: session key принят")
-	} else {
-		ownerTok, err = relayclient.ResolveToken(*token, *master, *tunnel)
-		if err != nil {
-			log.Fatalf("bridge: %v (или укажи -session-key)", err)
-		}
-		log.Printf("bridge: legacy-режим (owner-токен)")
+		log.Fatal("client: -wait должен быть больше нуля")
 	}
 
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
-		log.Fatalf("bridge: listen %s: %v", *listen, err)
+		log.Fatalf("client: listen %s: %v", *listen, err)
 	}
-	log.Printf("bridge: слушаю %s → relay=%s tunnel=%s", ln.Addr(), *relay, *tunnel)
+	log.Printf("client: слушаю %s → relay=%s tunnel=%s", ln.Addr(), *relay, tunnel)
 
 	hub := &sessionHub{}
-	go sessionManager(*relay, *tunnel, ownerTok, sessionTok, *wait, hub)
+	go sessionManager(*relay, tunnel, key, *wait, hub)
 
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			log.Printf("bridge: accept: %v", err)
+			log.Printf("client: accept: %v", err)
 			continue
 		}
 		go handleConn(conn, hub, *wait)
@@ -122,19 +100,19 @@ func main() {
 }
 
 // sessionManager — цикл «подключиться → paired → yamux → жить, пока жива».
-func sessionManager(relay, tunnel, ownerToken, sessionToken string, wait time.Duration, hub *sessionHub) {
+func sessionManager(relay, tunnel, key string, wait time.Duration, hub *sessionHub) {
 	for attempt := 0; ; attempt++ {
-		mux, err := establish(relay, tunnel, ownerToken, sessionToken, wait)
+		mux, err := establish(relay, tunnel, key, wait)
 		if err != nil {
-			log.Printf("bridge: туннель не готов: %v", err)
+			log.Printf("client: туннель не готов: %v", err)
 			d := reconnect.Delay(attempt)
-			log.Printf("bridge: повтор через %s", d)
+			log.Printf("client: повтор через %s", d)
 			time.Sleep(d)
 			continue
 		}
 		attempt = 0
 		hub.set(mux)
-		log.Printf("bridge: туннель готов (yamux)")
+		log.Printf("client: туннель готов (yamux)")
 
 		// Живём, пока сессия жива (обрыв WS роняет yamux).
 		t := time.NewTicker(250 * time.Millisecond)
@@ -144,24 +122,24 @@ func sessionManager(relay, tunnel, ownerToken, sessionToken string, wait time.Du
 		t.Stop()
 		hub.set(nil)
 		mux.Close()
-		log.Printf("bridge: туннель оборван, переподключаюсь")
+		log.Printf("client: туннель оборван, переподключаюсь")
 	}
 }
 
 // establish — handshake с релей, ожидание paired (с таймаутом), yamux-клиент.
-func establish(relay, tunnel, ownerToken, sessionToken string, wait time.Duration) (*yamux.Session, error) {
-	c, err := relayclient.Dial(relay, tunnel, ownerToken, sessionToken, protocol.RoleClient)
+func establish(relay, tunnel, key string, wait time.Duration) (*yamux.Session, error) {
+	c, err := relayclient.Dial(relay, tunnel, key, protocol.RoleClient)
 	if err != nil {
 		return nil, err
 	}
 
-	// Таймаут ожидания пары: если агент офлайн — рвём WS и ретраим с backoff.
+	// Таймаут ожидания пары: если сервер офлайн — рвём WS и ретраим с backoff.
 	var paired = make(chan struct{})
 	timer := time.AfterFunc(wait, func() {
 		select {
 		case <-paired:
 		default:
-			c.Close(protocol.CloseNotPaired, "timeout: agent offline")
+			c.Close(protocol.CloseNotPaired, "timeout: server offline")
 		}
 	})
 	defer timer.Stop()
@@ -185,7 +163,7 @@ func establish(relay, tunnel, ownerToken, sessionToken string, wait time.Duratio
 			close(paired)
 			break
 		}
-		// peer_closed до paired — агент переподключается, ждём дальше
+		// peer_closed до paired — сервер переподключается, ждём дальше
 	}
 
 	transport := wstransport.New(c)
@@ -211,7 +189,7 @@ func handleConn(local net.Conn, hub *sessionHub, wait time.Duration) {
 			break
 		}
 		if time.Now().After(deadline) {
-			log.Printf("bridge: %s: туннель офлайн (агент не подключился)", remote)
+			log.Printf("client: %s: туннель офлайн (сервер не подключился)", remote)
 			return
 		}
 		time.Sleep(100 * time.Millisecond)
@@ -219,12 +197,12 @@ func handleConn(local net.Conn, hub *sessionHub, wait time.Duration) {
 
 	stream, err := mux.Open()
 	if err != nil {
-		log.Printf("bridge: %s: открытие потока: %v", remote, err)
+		log.Printf("client: %s: открытие потока: %v", remote, err)
 		return
 	}
 	defer stream.Close()
-	log.Printf("bridge: сессия с %s открыта", remote)
-	defer log.Printf("bridge: сессия с %s закрыта", remote)
+	log.Printf("client: сессия с %s открыта", remote)
+	defer log.Printf("client: сессия с %s закрыта", remote)
 
 	done := make(chan error, 2)
 	go copyHalf(stream, local, func() { closeWrite(stream) }, done)

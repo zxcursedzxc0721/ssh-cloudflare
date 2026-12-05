@@ -18,7 +18,7 @@ function Build-Target {
     if ($Goarm) { $env:GOARM = $Goarm } else { Remove-Item env:GOARM -ErrorAction SilentlyContinue }
 
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
-    foreach ($cmd in @("agent", "bridge", "tokentool")) {
+    foreach ($cmd in @("server", "client")) {
         $out = Join-Path $Dir $cmd
         Write-Host "=> $Goos/$Goarch -> $out"
         go build -trimpath -ldflags "-s -w" -o $out "./cmd/$cmd"
@@ -30,7 +30,7 @@ function Build-Target {
 Remove-Item env:GOOS -ErrorAction SilentlyContinue
 Remove-Item env:GOARCH -ErrorAction SilentlyContinue
 $env:CGO_ENABLED = "0"
-foreach ($cmd in @("agent", "bridge", "tokentool")) {
+foreach ($cmd in @("server", "client")) {
     Write-Host "=> windows -> bin/$cmd.exe"
     go build -trimpath -ldflags "-s -w" -o "bin/$cmd.exe" "./cmd/$cmd"
     if ($LASTEXITCODE -ne 0) { throw "build failed: $cmd (windows)" }
@@ -46,7 +46,7 @@ Build-Target -Goos "linux" -Goarch "arm" -Goarm "7" -Dir "bin/termux-arm"
 $env:GOOS = "android"; $env:GOARCH = "arm64"; $env:CGO_ENABLED = "0"
 Remove-Item env:GOARM -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path "bin/android-arm64" | Out-Null
-foreach ($cmd in @("agent", "bridge")) {
+foreach ($cmd in @("server", "client")) {
     $out = "bin/android-arm64/$cmd-pie"
     Write-Host "=> android/arm64 (PIE) -> $out"
     go build -buildmode=pie -trimpath -ldflags "-s -w" -o $out "./cmd/$cmd"
@@ -70,7 +70,7 @@ function Test-Elf {
     $sz = [math]::Round((Get-Item $Path).Length / 1MB, 1)
     Write-Host ("ok: {0} (ELF, machine={1}, {2} MiB)" -f $Path, $m, $sz)
 }
-foreach ($cmd in @("agent", "bridge", "tokentool")) {
+foreach ($cmd in @("server", "client")) {
     Test-Elf "bin/termux-arm64/$cmd" 183   # AArch64
     Test-Elf "bin/termux-arm/$cmd" 40      # ARM
 }
@@ -84,12 +84,12 @@ foreach ($t in @(
     $stage = "dist/ssh-bridge-termux-$($t.Arch)"
     Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    foreach ($f in @("agent", "bridge", "tokentool")) {
+    foreach ($f in @("server", "client")) {
         Copy-Item "$($t.Src)/$f" "$stage/$f"
     }
     # PIE fallback exists for arm64 only (android/arm needs cgo).
     if ($t.Arch -eq "arm64") {
-        foreach ($f in @("agent-pie", "bridge-pie")) {
+        foreach ($f in @("server-pie", "client-pie")) {
             Copy-Item "bin/android-arm64/$f" "$stage/$f"
         }
     }

@@ -9,8 +9,9 @@ import type { Env } from "./env";
  *   WS   /t/<id>     — WebSocket-туннель; id (8..64 символа [A-Za-z0-9_-])
  *                     определяет Durable Object Tunnel (idFromName → глобально
  *                     один и тот же инстанс, независимо от colo).
- *                     DO получает id через заголовок x-tunnel-id (нужен
- *                     для вывода HMAC-токена туннеля при hello).
+ *                     DO получает id через заголовок x-tunnel-id.
+ *
+ * Ключ проверяется внутри DO: tunnel_id должен быть выведен из ключа.
  */
 const TUNNEL_PATH = /^\/t\/([A-Za-z0-9_-]{8,64})$/;
 
@@ -19,12 +20,6 @@ export default {
     const url = new URL(req.url);
 
     if (url.pathname === "/" || url.pathname === "/health") {
-      if (!env.AUTH_TOKEN) {
-        return new Response("ssh-bridge relay: AUTH_TOKEN is not configured\n", {
-          status: 503,
-          headers: { "content-type": "text/plain; charset=utf-8" },
-        });
-      }
       return new Response("ssh-bridge relay ok\n", {
         status: 200,
         headers: { "content-type": "text/plain; charset=utf-8" },

@@ -1,7 +1,7 @@
 // Package wstransport — адаптер «WS-клиент релея → io.ReadWriteCloser» для yamux.
 //
-// Одно WS-соединение между agent и bridge становится байтовым потоком,
-// поверх которого yamux мультиплексирует несколько SSH-сессий (фаза 3).
+// Одно WS-соединение между server и client становится байтовым потоком,
+// поверх которого yamux мультиплексирует несколько SSH-сессий.
 // Служебные текстовые кадры релея обрабатываются здесь: peer_closed
 // превращается в ошибку чтения, от которой падает yamux-сессия.
 package wstransport
@@ -76,7 +76,7 @@ func (t *Conn) Close() error {
 	return nil
 }
 
-// YamuxConfig — общий конфиг yamux для agent и bridge (фаза 4):
+// YamuxConfig — общий конфиг yamux для server и client:
 // keepalive 15s быстро детектит оборванный туннель, логи yamux глушим.
 func YamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()

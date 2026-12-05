@@ -4,9 +4,6 @@ package relayclient
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/protocol"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/tunnelkey"
 )
 
 // Client — открытое соединение с релеем после успешного handshake.
@@ -58,11 +56,18 @@ func ResolveURL(relayURL, tunnel string) (string, error) {
 }
 
 // Dial подключается к релею и проходит handshake: hello → ожидает {"ok":true}.
-// token — owner-токен (агент/legacy), session — сессионный токен. Для клиента
-// в session-режиме достаточно только session.
-func Dial(relayURL, tunnel, token, session string, role protocol.Role) (*Client, error) {
-	if token == "" && session == "" {
-		return nil, fmt.Errorf("relay token/session is empty")
+// tunnel должен быть выведен из key (tunnelkey.TunnelID); это проверяется.
+func Dial(relayURL, tunnel, key string, role protocol.Role) (*Client, error) {
+	key, err := tunnelkey.Normalize(key)
+	if err != nil {
+		return nil, err
+	}
+	wantTunnel, err := tunnelkey.TunnelID(key)
+	if err != nil {
+		return nil, err
+	}
+	if tunnel != wantTunnel {
+		return nil, errors.New("tunnel_id не соответствует ключу")
 	}
 	url, err := ResolveURL(relayURL, tunnel)
 	if err != nil {
@@ -82,10 +87,9 @@ func Dial(relayURL, tunnel, token, session string, role protocol.Role) (*Client,
 	conn.SetReadLimit(1 << 20)
 
 	hello, err := json.Marshal(protocol.Hello{
-		V:       protocol.Version,
-		Role:    role,
-		Token:   token,
-		Session: session,
+		V:    protocol.Version,
+		Role: role,
+		Key:  key,
 	})
 	if err != nil {
 		conn.Close(protocol.CloseProtocolError, "marshal hello")
@@ -116,7 +120,7 @@ func Dial(relayURL, tunnel, token, session string, role protocol.Role) (*Client,
 		if reason == "" {
 			reason = "rejected"
 		}
-		conn.Close(protocol.CloseBadToken, "rejected")
+		conn.Close(protocol.CloseBadKey, "rejected")
 		return nil, fmt.Errorf("relay rejected hello: %s", reason)
 	}
 	return c, nil
@@ -166,26 +170,4 @@ func CloseCode(err error) (int, bool) {
 		return int(ce.Code), true
 	}
 	return 0, false
-}
-
-// DeriveToken — фаза 2: токен туннеля = HMAC-SHA256(мастер, tunnel_id) в hex.
-// Тот же вывод делает релей (relay/src/auth.ts → expectedToken).
-func DeriveToken(master, tunnel string) string {
-	mac := hmac.New(sha256.New, []byte(master))
-	mac.Write([]byte(tunnel))
-	return hex.EncodeToString(mac.Sum(nil))
-}
-
-// ResolveToken выбирает токен: -master (выводит per-tunnel) либо -token as-is.
-func ResolveToken(token, master, tunnel string) (string, error) {
-	if master != "" {
-		if tunnel == "" {
-			return "", errors.New("для -master нужен -tunnel")
-		}
-		return DeriveToken(master, tunnel), nil
-	}
-	if token != "" {
-		return token, nil
-	}
-	return "", errors.New("нужен -token (готовый токен туннеля) или -master (мастер-токен)")
 }
