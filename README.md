@@ -24,6 +24,7 @@ Cloudflare: оба конца сами устанавливают исходящ
 | `internal/relayclient` | WS-клиент релея: handshake, DeriveToken/ResolveToken | Go |
 | `internal/wstransport` | Адаптер WS → io.ReadWriteCloser для yamux | Go |
 | `internal/reconnect` | Backoff с джиттером (1s→30s, ±50%) | Go |
+| `python/ssh_bridge.py` | **Клиент одной строкой**: `agent`/`bridge`/`token` — полная замена Go-бинарников, только stdlib (WS + yamux написаны с нуля) | Python |
 
 ## Протокол (согласован с `relay/src/tunnel.ts`)
 
@@ -55,7 +56,7 @@ $master | npx wrangler secret put AUTH_TOKEN      # мастер-токен (с�
 
 ```powershell
 # либо вывести готовый токен:
-bin\tokentool.exe -master <AUTH_TOKEN> -tunnel myhome1
+bin\tokentool.exe -master <AUTH_TOKEN> -tunnel myhome01
 # либо сразу передать мастер агенту/bridge флагом -master (он сами выведут HMAC)
 ```
 
@@ -63,14 +64,14 @@ bin\tokentool.exe -master <AUTH_TOKEN> -tunnel myhome1
 
 ```powershell
 bin\agent.exe -relay https://ssh-bridge-relay.<аккаунт>.workers.dev `
-              -tunnel myhome1 -master <AUTH_TOKEN> -target 127.0.0.1:22
+              -tunnel myhome01 -master <AUTH_TOKEN> -target 127.0.0.1:22
 ```
 
 ### 4. Bridge — на вашей машине + подключение
 
 ```powershell
 bin\bridge.exe -relay https://ssh-bridge-relay.<аккаунт>.workers.dev `
-               -tunnel myhome1 -master <AUTH_TOKEN> -listen 127.0.0.1:2222
+               -tunnel myhome01 -master <AUTH_TOKEN> -listen 127.0.0.1:2222
 ```
 
 ```powershell
@@ -112,6 +113,22 @@ sshd на ПК с `PasswordAuthentication no` — сгенерируй ключ 
 оптимизации батареи. Пакет также содержит `agent` — им можно открыть доступ
 к самому телефону (Termux `sshd` слушает `8022`), см. `termux/README.txt`.
 
+### 6. Python-клиент — альтернатива Go-бинарникам
+
+`python/ssh_bridge.py` — один файл на стандартной библиотеке (pip не нужен),
+те же команды и флаги, что у Go. Бинарно совместим с Go-клиентами: можно
+смешивать (Go-агент ↔ Python-мост и наоборот — проверено).
+
+```powershell
+python python\ssh_bridge.py token -master <AUTH_TOKEN> -tunnel myhome01   # как tokentool
+python python\ssh_bridge.py agent  -relay <URL> -tunnel myhome01 -master <AUTH_TOKEN> -target 127.0.0.1:22
+python python\ssh_bridge.py bridge -relay <URL> -tunnel myhome01 -master <AUTH_TOKEN> -listen 127.0.0.1:2222
+```
+
+В Termux вместо Go-пакета: `pkg install python`, скопировать файл на телефон
+и запускать `bridge` той же командой. Env-переменные те же:
+`RELAY_URL`, `TUNNEL_ID`, `RELAY_TOKEN`, `SSH_BRIDGE_MASTER`, `SSHD_TARGET`.
+
 ## Тесты
 
 ```powershell
@@ -134,5 +151,8 @@ node test\e2e-tunnel.mjs
 - [x] Фаза 3: yamux — параллельные ssh/scp через одно WS (проверено e2e)
 - [x] Фаза 4: reconnect с backoff+джиттером, takeover вместо busy, keepalive 15s
       (проверено: убийство агента на ходу → ssh восстанавливается)
+- [x] Python-клиент `python/ssh_bridge.py` (stdlib-only, свой WS + свой yamux):
+      токен = Go байт-в-байт, все комбинации Go↔Python, мультиплекс,
+      переподключение, takeover, scp 2 МБ, relay-test 11/11, e2e 4/4
 - [ ] Фаза 5: установщик, сервисы — по решению владельца, пропущена
 - [ ] Фаза 6: метрики/наблюдаемость
