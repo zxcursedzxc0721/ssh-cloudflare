@@ -29,9 +29,7 @@
 - [Сборка из исходников](#сборка-из-исходников)
 - [Протокол](#протокол)
 - [Безопасность](#безопасность)
-- [Тестирование](#тестирование)
 - [Структура репозитория](#структура-репозитория)
-- [Документация](#документация)
 - [Лицензия](#лицензия)
 
 ## Возможности
@@ -214,8 +212,6 @@ ssh -p 2222 <user>@127.0.0.1  # ssh с телефона на домашний П
 - Если статический бинарник не запускается, в пакете есть PIE-фолбэк:
   `bridge-pie` / `agent-pie` (только arm64).
 
-Пошаговая инструкция для телефона — в [PHONE.md](PHONE.md).
-
 ## Python-клиент
 
 `python/ssh_bridge.py` — один файл, только стандартная библиотека (pip не нужен):
@@ -294,22 +290,6 @@ npm run deploy
   не ограничено по времени, но при обновлении рантайма CF даёт ~20 минут на
   дренаж — поэтому переподключение обязательно (оно встроено).
 
-## Тестирование
-
-```bash
-cd relay
-npm test                 # 11 проверок протокола против локального релея
-RELAY_URL=https://ssh-bridge-relay.<account>.workers.dev npm test   # против прода
-```
-
-Тест проверяет health, закрытие без hello, неверный токен, HMAC-handshake,
-paired, пересылку данных в обе стороны, ping/pong, takeover обоих концов и
-переиспользование туннеля.
-
-Проверено на практике: параллельные SSH-сессии, `scp` (2 МБ, SHA-256 совпал),
-перезапуск агента посреди сессии, вход по паролю и по ключу, все комбинации
-Go ↔ Python клиентов.
-
 ## Структура репозитория
 
 ```text
@@ -317,8 +297,7 @@ Go ↔ Python клиентов.
 ├── relay/                  # Cloudflare Worker + Durable Object (TypeScript)
 │   ├── src/index.ts        # HTTP + WS upgrade, /t/<tunnel_id>
 │   ├── src/tunnel.ts       # логика пар и takeover
-│   ├── src/auth.ts         # HMAC-SHA256, constant-time
-│   └── test/relay-test.mjs # 11 проверок протокола
+│   └── src/auth.ts         # HMAC-SHA256, constant-time
 ├── cmd/
 │   ├── agent/              # домашний ПК: WS + yamux server → sshd
 │   ├── bridge/             # машина подключения: TCP listener + yamux client
@@ -326,15 +305,8 @@ Go ↔ Python клиентов.
 ├── internal/               # protocol, relayclient, wstransport, reconnect
 ├── python/ssh_bridge.py    # независимый клиент (stdlib-only)
 ├── termux/                 # install.sh / start.sh / README.txt
-├── build.ps1               # кросс-сборка Windows + Android + архивы
-├── PHONE.md                # инструкция для телефона
-└── HANDOFF.md              # технические заметки по проекту
+└── build.ps1               # кросс-сборка Windows + Android + архивы
 ```
-
-## Документация
-
-- [PHONE.md](PHONE.md) — пошаговое подключение с телефона через Termux.
-- [HANDOFF.md](HANDOFF.md) — детали реализации, известные ловушки и заметки.
 
 ## Лицензия
 
