@@ -71,16 +71,16 @@ sequenceDiagram
     participant A as agent
     participant D as sshd
 
-    A->>R: WSS /t/<tunnel_id> + hello(role=agent, owner token, session token)
-    R-->>A: ok; хеш session token сохранён
-    B->>R: WSS /t/<tunnel_id> + hello(role=client, session token)
+    A->>R: WSS /t/tunnel_id + hello (agent, owner + session)
+    R-->>A: ok, сохранён SHA-256 session token
+    B->>R: WSS /t/tunnel_id + hello (client, session)
     R-->>B: ok
     R-->>A: paired
     R-->>B: paired
     U->>B: TCP 127.0.0.1:2222
     B->>A: yamux stream
     A->>D: TCP 127.0.0.1:22
-    D-->>U: SSH-сессия (сквозное шифрование)
+    D-->>U: SSH-сессия, сквозное шифрование
 ```
 
 ## Компоненты
