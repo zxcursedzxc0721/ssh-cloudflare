@@ -128,18 +128,3 @@ python python\ssh_bridge.py bridge -relay <URL> -tunnel myhome01 -master <AUTH_T
 В Termux вместо Go-пакета: `pkg install python`, скопировать файл на телефон
 и запускать `bridge` той же командой. Env-переменные те же:
 `RELAY_URL`, `TUNNEL_ID`, `RELAY_TOKEN`, `SSH_BRIDGE_MASTER`, `SSHD_TARGET`.
-
-## Тесты
-
-```powershell
-# юнит-интеграционный тест релея (локальный: cd relay; npx wrangler dev)
-node relay\test\relay-test.mjs
-
-# сквозной тест туннеля: reuse, ДВЕ ПАРАЛЛЕЛЬНЫЕ сессии (yamux), 100 КБ
-node test\e2e-tunnel.mjs
-
-# против прода
-$env:RELAY_URL = "https://ssh-bridge-relay.<аккаунт>.workers.dev"
-node relay\test\relay-test.mjs
-node test\e2e-tunnel.mjs
-```
