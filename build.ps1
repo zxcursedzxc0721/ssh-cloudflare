@@ -1,6 +1,6 @@
 # build.ps1 - cross-compile all ssh-bridge binaries.
-# Windows binaries go to bin/ (tests use them), Termux/Android binaries
-# go to bin/termux-arm64/ and bin/termux-arm/.
+# Windows binaries go to bin/, Termux/Android binaries go to
+# bin/termux-arm64/ and bin/termux-arm/.
 # CGO is off: static ELF compatible with Android/Termux bionic.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
@@ -101,7 +101,9 @@ foreach ($t in @(
     tar -czf $tar -C dist "ssh-bridge-termux-$($t.Arch)"
     if ($LASTEXITCODE -ne 0) { throw "tar failed: $tar" }
     Remove-Item -Recurse -Force $stage
+    $hash = (Get-FileHash $tar -Algorithm SHA256).Hash.ToLower()
+    "$hash  $(Split-Path $tar -Leaf)" | Set-Content -Encoding ASCII "$tar.sha256"
     $sz = [math]::Round((Get-Item $tar).Length / 1MB, 1)
-    Write-Host ("ok: {0} ({1} MiB)" -f $tar, $sz)
+    Write-Host ("ok: {0} ({1} MiB, sha256={2})" -f $tar, $sz, $hash)
 }
 Write-Host "Done."

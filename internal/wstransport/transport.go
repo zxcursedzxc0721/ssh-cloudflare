@@ -15,8 +15,8 @@ import (
 	"github.com/coder/websocket"
 	"github.com/hashicorp/yamux"
 
-	"sshbridge/internal/protocol"
-	"sshbridge/internal/relayclient"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/protocol"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/relayclient"
 )
 
 // ErrPeerClosed — релей сообщил, что противоположный конец отключился.

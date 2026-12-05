@@ -19,6 +19,12 @@ export default {
     const url = new URL(req.url);
 
     if (url.pathname === "/" || url.pathname === "/health") {
+      if (!env.AUTH_TOKEN) {
+        return new Response("ssh-bridge relay: AUTH_TOKEN is not configured\n", {
+          status: 503,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
       return new Response("ssh-bridge relay ok\n", {
         status: 200,
         headers: { "content-type": "text/plain; charset=utf-8" },

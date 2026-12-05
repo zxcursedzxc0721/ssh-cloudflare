@@ -10,19 +10,27 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/coder/websocket"
 
-	"sshbridge/internal/protocol"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/protocol"
 )
 
 // Client — открытое соединение с релеем после успешного handshake.
 type Client struct {
 	conn *websocket.Conn
 	mu   sync.Mutex
+}
+
+var tunnelIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{8,64}$`)
+
+// ValidTunnelID проверяет тот же формат, что и Worker в relay/src/index.ts.
+func ValidTunnelID(tunnel string) bool {
+	return tunnelIDRe.MatchString(tunnel)
 }
 
 // ResolveURL превращает базовый URL релея в URL туннеля.
@@ -43,14 +51,18 @@ func ResolveURL(relayURL, tunnel string) (string, error) {
 	if tunnel == "" {
 		return "", fmt.Errorf("tunnel id is empty")
 	}
+	if !ValidTunnelID(tunnel) {
+		return "", fmt.Errorf("tunnel id must be 8..64 chars [A-Za-z0-9_-]")
+	}
 	return u + "/t/" + tunnel, nil
 }
 
 // Dial подключается к релею и проходит handshake: hello → ожидает {"ok":true}.
-// При отклонении (bad token/busy) возвращает ошибку с причиной от релея.
-func Dial(relayURL, tunnel, token string, role protocol.Role) (*Client, error) {
-	if token == "" {
-		return nil, fmt.Errorf("relay token is empty")
+// token — owner-токен (агент/legacy), session — сессионный токен. Для клиента
+// в session-режиме достаточно только session.
+func Dial(relayURL, tunnel, token, session string, role protocol.Role) (*Client, error) {
+	if token == "" && session == "" {
+		return nil, fmt.Errorf("relay token/session is empty")
 	}
 	url, err := ResolveURL(relayURL, tunnel)
 	if err != nil {
@@ -64,8 +76,17 @@ func Dial(relayURL, tunnel, token string, role protocol.Role) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ws dial %s: %w", url, err)
 	}
+	// Python-клиент отправляет yamux-кадры до 64 КиБ; дефолтные 32 КиБ
+	// coder/websocket обрезали бы большие кадры. Relay дополнительно
+	// ограничивает кадры своим MAX_DATA_BYTES.
+	conn.SetReadLimit(1 << 20)
 
-	hello, err := json.Marshal(protocol.Hello{V: protocol.Version, Role: role, Token: token})
+	hello, err := json.Marshal(protocol.Hello{
+		V:       protocol.Version,
+		Role:    role,
+		Token:   token,
+		Session: session,
+	})
 	if err != nil {
 		conn.Close(protocol.CloseProtocolError, "marshal hello")
 		return nil, err
@@ -113,12 +134,16 @@ func (c *Client) WriteJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	return c.write(context.Background(), websocket.MessageText, data)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return c.write(ctx, websocket.MessageText, data)
 }
 
 // WriteData отправляет бинарный кадр (байты SSH-трафика).
 func (c *Client) WriteData(data []byte) error {
-	return c.write(context.Background(), websocket.MessageBinary, data)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	return c.write(ctx, websocket.MessageBinary, data)
 }
 
 // Read читает следующий кадр от релея.

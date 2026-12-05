@@ -25,13 +25,17 @@ function bytesToHex(bytes: Uint8Array): string {
 }
 
 /**
- * Фаза 2: токен конкретного туннеля = HMAC-SHA256(мастер-токен, tunnel_id) в hex.
+ * Токен владельца туннеля = HMAC-SHA256(мастер-токен, tunnel_id) в hex.
  * Релей знает только мастер-токен (Worker secret) и выводит ожидаемый токен
- * для любого туннеля без хранилища. Клиенты вычисляют то же самое локально
- * (см. Go: relayclient.DeriveToken), либо получают готовый per-tunnel токен.
- * Утечка токена одного туннеля не открывает остальные.
+ * для любого туннеля без хранилища. Агент вычисляет то же самое локально.
+ *
+ * Если мастер-токен не задан, возвращается пустая строка. Вызывающий код
+ * обязан трактовать это как ошибку конфигурации (fail closed), а не как
+ * «любой токен подходит».
  */
-export async function expectedToken(master: string, tunnelId: string): Promise<string> {
+export async function expectedToken(master: string | undefined, tunnelId: string): Promise<string> {
+  if (!master || !tunnelId) return "";
+
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(master),
@@ -45,4 +49,10 @@ export async function expectedToken(master: string, tunnelId: string): Promise<s
     new TextEncoder().encode(tunnelId),
   );
   return bytesToHex(new Uint8Array(mac));
+}
+
+/** SHA-256 в hex — используется для хранения только хеша сессионного ключа. */
+export async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return bytesToHex(new Uint8Array(digest));
 }

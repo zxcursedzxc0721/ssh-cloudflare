@@ -13,9 +13,9 @@
   token  — выводит токен туннеля из мастер-токена (HMAC-SHA256).
 
 Примеры:
-  python ssh_bridge.py agent  -relay https://relay -tunnel myhomemain -master <AUTH>
-  python ssh_bridge.py bridge -relay https://relay -tunnel myhomemain -master <AUTH>
-  python ssh_bridge.py token  -master <AUTH> -tunnel myhomemain
+  python ssh_bridge.py agent  -relay https://relay -tunnel myhomemain -master <OWNER>
+  python ssh_bridge.py bridge -relay https://relay -tunnel myhomemain -session-key <KEY>
+  python ssh_bridge.py token  -master <OWNER> -tunnel myhomemain
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import random
+import re
 import secrets
 import socket
 import ssl
@@ -37,7 +38,7 @@ import threading
 import time
 import urllib.parse
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 log = logging.getLogger("ssh-bridge")
 
@@ -52,6 +53,7 @@ CLOSE_BAD_TOKEN = 4401
 CLOSE_NOT_PAIRED = 4402
 CLOSE_PEER_GONE = 4403
 CLOSE_REPLACED = 4410
+CLOSE_RELAY_CONFIG = 1011
 
 
 class WSClosed(Exception):
@@ -314,24 +316,83 @@ def resolve_url(relay: str, tunnel: str) -> str:
         raise BridgeError(f"relay URL must be http(s):// or ws(s)://, got {relay!r}")
     if not tunnel:
         raise BridgeError("tunnel id is empty")
+    if not _valid_tunnel(tunnel):
+        raise BridgeError("tunnel id must be 8..64 chars [A-Za-z0-9_-]")
     return u + "/t/" + tunnel
 
 
+_TUNNEL_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+
+
+def _valid_tunnel(tunnel: str) -> bool:
+    return bool(_TUNNEL_RE.match(tunnel or ""))
+
+
+def _parse_host_port(value: str, default_port: int) -> tuple[str, int]:
+    """host:port, [IPv6]:port или голый IPv6 с default_port."""
+    v = (value or "").strip()
+    if not v:
+        raise ValueError("пустой адрес")
+    if v.startswith("["):
+        host, sep, rest = v[1:].partition("]")
+        if not sep:
+            raise ValueError("незакрытый [")
+        if rest.startswith(":"):
+            return host, int(rest[1:])
+        if rest:
+            raise ValueError("мусор после ]")
+        return host, default_port
+    if v.count(":") == 1:
+        host, port = v.rsplit(":", 1)
+        return host, int(port)
+    if v.count(":") > 1:
+        # Голый IPv6 без порта — порт по умолчанию.
+        return v, default_port
+    return v, default_port
+
+
 def derive_token(master: str, tunnel: str) -> str:
-    """Токен туннеля = HMAC-SHA256(мастер, tunnel_id) в hex."""
+    """Owner-токен туннеля = HMAC-SHA256(owner secret, tunnel_id) в hex."""
     return hmac.new(master.encode("utf-8"), tunnel.encode("utf-8"),
                     hashlib.sha256).hexdigest()
 
 
+def derive_session_token(key: str, tunnel: str) -> str:
+    """Сессионный токен = HMAC-SHA256(key, "session:" + tunnel_id)."""
+    return hmac.new(key.encode("utf-8"), ("session:" + tunnel).encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
 def resolve_token(token: str, master: str, tunnel: str) -> str:
-    """Выбор токена: -master (выводит per-tunnel) либо -token as-is."""
+    """Выбор owner-токена: -master (выводит per-tunnel) либо -token as-is."""
     if master:
         if not tunnel:
             raise BridgeError("для -master нужен -tunnel")
         return derive_token(master, tunnel)
     if token:
         return token
-    raise BridgeError("нужен -token (готовый токен туннеля) или -master (мастер-токен)")
+    raise BridgeError("нужен -token (owner-токен) или -master (owner-секрет)")
+
+
+def resolve_session_key(value: str, allow_auto: bool) -> str:
+    """Разбирает -session-key: auto/ask/off/значение (мин. 12 символов)."""
+    v = (value or "").strip()
+    if not v or v == "off":
+        return ""
+    if v == "auto":
+        if not allow_auto:
+            raise BridgeError("session key: 'auto' доступен только агенту")
+        return secrets.token_urlsafe(16)
+    if v == "ask":
+        try:
+            v = input("Введите сессионный ключ (Enter — сгенерировать): ").strip()
+        except EOFError:
+            v = ""
+        if not v:
+            return secrets.token_urlsafe(16)
+    if len(v) < 12:
+        raise BridgeError("session key: минимум 12 символов")
+    return v
 
 
 class RelayConn:
@@ -341,16 +402,21 @@ class RelayConn:
         self.ws = ws
 
     @classmethod
-    def dial(cls, relay: str, tunnel: str, token: str, role: str,
-             timeout: float = 15.0) -> "RelayConn":
-        if not token:
-            raise RelayError("relay token is empty")
+    def dial(cls, relay: str, tunnel: str, token: str, session: str,
+             role: str, timeout: float = 15.0) -> "RelayConn":
+        if not token and not session:
+            raise RelayError("relay token/session is empty")
         url = resolve_url(relay, tunnel)
         ws = WebSocket.connect(url, timeout=timeout)
         # WebSocket.connect снимает таймаут после handshake — возвращаем
         # его на время обмена hello/ok, чтобы не зависнуть навсегда.
         ws.sock.settimeout(timeout)
-        hello = json.dumps({"v": PROTOCOL_VERSION, "role": role, "token": token})
+        body = {"v": PROTOCOL_VERSION, "role": role}
+        if token:
+            body["token"] = token
+        if session:
+            body["session"] = session
+        hello = json.dumps(body)
         try:
             ws.send_text(hello)
             op, data = ws.recv()
@@ -850,29 +916,52 @@ def _delay(attempt: int) -> float:
     return half + random.random() * half
 
 
-def _copy_bidir(a_read, a_write, a_close, b_read, b_write, b_close) -> None:
-    """Двунаправленное копирование: пока одна сторона не умрёт, копируем."""
-    done = threading.Event()
+def _copy_bidir(a_read, a_write, a_half, a_close,
+                b_read, b_write, b_half, b_close) -> None:
+    """Двунаправленное копирование с half-close.
 
-    def _pump(src_read, dst_write, dst_close):
+    Когда чтение с одной стороны закончилось (EOF), отправляем FIN только
+    в этом направлении и продолжаем читать ответ. Полное закрытие — после
+    завершения обеих копий. Так SSH не теряет хвост вывода.
+    """
+    errors: list[BaseException] = []
+    closed = threading.Event()
+
+    def _pump(src_read, dst_write, dst_half):
         try:
             while True:
                 data = src_read(65536)
                 if not data:
                     break
                 dst_write(data)
-        except Exception:  # noqa: BLE001 — обрыв любой стороны завершает копию
-            pass
+        except Exception as e:  # noqa: BLE001 — обрыв стороны завершает копию
+            errors.append(e)
         finally:
-            done.set()
+            try:
+                dst_half()
+            except Exception:
+                pass
 
-    t1 = threading.Thread(target=_pump, args=(a_read, b_write, b_close),
+    t1 = threading.Thread(target=_pump, args=(a_read, b_write, b_half),
                           daemon=True)
-    t2 = threading.Thread(target=_pump, args=(b_read, a_write, a_close),
+    t2 = threading.Thread(target=_pump, args=(b_read, a_write, a_half),
                           daemon=True)
     t1.start()
     t2.start()
-    done.wait()
+
+    # При ошибке будим вторую копию полным закрытием; при чистом EOF
+    # спокойно ждём, пока противоположная сторона пришлёт свой FIN.
+    while t1.is_alive() or t2.is_alive():
+        t1.join(0.2)
+        t2.join(0.2)
+        if errors and not closed.is_set():
+            closed.set()
+            for fn in (a_close, b_close):
+                try:
+                    fn()
+                except Exception:
+                    pass
+
     for fn in (a_close, b_close):
         try:
             fn()
@@ -885,38 +974,52 @@ def _copy_bidir(a_read, a_write, a_close, b_read, b_write, b_close) -> None:
 # ===========================================================================
 
 
-def _agent_once(relay: str, tunnel: str, token: str, target: str) -> bool:
+def _agent_once(relay: str, tunnel: str, owner_token: str,
+                session_token: str, target: str) -> bool:
     """Одно WS-подключение: handshake → paired → yamux-сервер. served=True."""
-    conn = RelayConn.dial(relay, tunnel, token, "agent")
+    conn = RelayConn.dial(relay, tunnel, owner_token, session_token, "agent")
+    stop_hb = threading.Event()
+    if session_token:
+        threading.Thread(target=_relay_heartbeat, args=(conn, stop_hb),
+                         name="relay-heartbeat", daemon=True).start()
     try:
         conn.wait_paired(None)  # первый bridge может прийти в любой момент
+
+        sess = YamuxSession(conn, client=False)
+        log.info("agent: туннель готов, жду SSH-потоков (yamux)")
+        try:
+            while not sess.is_closed():
+                try:
+                    stream = sess.accept_stream(timeout=1.0)
+                except TimeoutError:
+                    continue
+                except SessionClosed:
+                    break
+                threading.Thread(target=_agent_handle_stream,
+                                 args=(stream, target), daemon=True).start()
+        finally:
+            sess.close()
+        return True
     except Exception:
         conn.close(CLOSE_NORMAL, "agent: handshake failed")
         raise
-
-    sess = YamuxSession(conn, client=False)
-    log.info("agent: туннель готов, жду SSH-потоков (yamux)")
-    try:
-        while not sess.is_closed():
-            try:
-                stream = sess.accept_stream(timeout=1.0)
-            except TimeoutError:
-                continue
-            except SessionClosed:
-                break
-            threading.Thread(target=_agent_handle_stream,
-                             args=(stream, target), daemon=True).start()
     finally:
-        sess.close()
-    return True
+        stop_hb.set()
+
+
+def _relay_heartbeat(conn: RelayConn, stop: threading.Event) -> None:
+    """Продлевает TTL сессионной регистрации на релее (каждые 20 с)."""
+    while not stop.wait(20.0):
+        try:
+            conn.send_text({"v": PROTOCOL_VERSION, "ping": True})
+        except Exception:
+            return
 
 
 def _agent_handle_stream(stream: YamuxStream, target: str) -> None:
     """Одна SSH-сессия: дозвон до sshd + двунаправленное копирование."""
-    host, _, port = target.rpartition(":")
-    host = host or "127.0.0.1"
     try:
-        port_n = int(port)
+        host, port_n = _parse_host_port(target, 22)
     except ValueError:
         log.info("agent: неверный -target %r (ожидается host:port)", target)
         stream.close()
@@ -936,6 +1039,12 @@ def _agent_handle_stream(stream: YamuxStream, target: str) -> None:
     def _sock_write(data):
         remote.sendall(data)
 
+    def _sock_half():
+        try:
+            remote.shutdown(socket.SHUT_WR)
+        except Exception:
+            pass
+
     def _sock_close():
         try:
             remote.shutdown(socket.SHUT_RDWR)
@@ -946,8 +1055,8 @@ def _agent_handle_stream(stream: YamuxStream, target: str) -> None:
         except Exception:
             pass
 
-    _copy_bidir(_sock_read, _sock_write, _sock_close,
-                stream.read, stream.write, stream.close)
+    _copy_bidir(_sock_read, _sock_write, _sock_half, _sock_close,
+                stream.read, stream.write, stream.close, stream.close)
     log.info("agent: SSH-сессия закрыта (%s)", target)
 
 
@@ -956,11 +1065,22 @@ def run_agent(args) -> int:
     if not tunnel:
         log.error("agent: нужен -tunnel (или TUNNEL_ID)")
         return 1
+    if not _valid_tunnel(tunnel):
+        log.error("agent: tunnel id: нужно 8..64 символа [A-Za-z0-9_-]")
+        return 1
     try:
-        token = resolve_token(args.token, args.master, tunnel)
+        owner_token = resolve_token(args.token, args.master, tunnel)
+        session_key = resolve_session_key(args.session_key, allow_auto=True)
     except BridgeError as e:
         log.error("agent: %s", e)
         return 1
+    session_token = derive_session_token(session_key, tunnel) if session_key else ""
+
+    if session_token:
+        log.info("agent: session key: %s", session_key)
+        log.info("agent: на клиенте: -tunnel %s -session-key %s", tunnel, session_key)
+    else:
+        log.info("agent: session key выключен, работаю в legacy-режиме")
 
     log.info("agent: relay=%s tunnel=%s target=%s", args.relay, tunnel, args.target)
     attempt = 0
@@ -968,7 +1088,8 @@ def run_agent(args) -> int:
         start = time.monotonic()
         served = False
         try:
-            served = _agent_once(args.relay, tunnel, token, args.target)
+            served = _agent_once(args.relay, tunnel, owner_token,
+                                 session_token, args.target)
         except BridgeError as e:
             log.info("agent: %s", e)
         except Exception as e:  # noqa: BLE001
@@ -1005,9 +1126,9 @@ class _Hub:
             return None
 
 
-def _bridge_establish(relay: str, tunnel: str, token: str,
-                      wait: float) -> YamuxSession:
-    conn = RelayConn.dial(relay, tunnel, token, "client")
+def _bridge_establish(relay: str, tunnel: str, owner_token: str,
+                      session_token: str, wait: float) -> YamuxSession:
+    conn = RelayConn.dial(relay, tunnel, owner_token, session_token, "client")
     try:
         conn.wait_paired(wait)
     except BridgeError:
@@ -1016,13 +1137,14 @@ def _bridge_establish(relay: str, tunnel: str, token: str,
     return YamuxSession(conn, client=True)
 
 
-def _bridge_session_manager(relay: str, tunnel: str, token: str,
-                            wait: float, hub: _Hub) -> None:
+def _bridge_session_manager(relay: str, tunnel: str, owner_token: str,
+                            session_token: str, wait: float, hub: _Hub) -> None:
     attempt = 0
     while True:
         try:
-            sess = _bridge_establish(relay, tunnel, token, wait)
-        except BridgeError as e:
+            sess = _bridge_establish(relay, tunnel, owner_token,
+                                     session_token, wait)
+        except Exception as e:  # noqa: BLE001 — OSError/TLS/DNS тоже ретраим
             log.info("bridge: туннель не готов: %s", e)
             d = _delay(attempt)
             attempt += 1
@@ -1066,6 +1188,12 @@ def _bridge_handle_conn(local: socket.socket, hub: _Hub, wait: float) -> None:
         def _sock_write(data):
             local.sendall(data)
 
+        def _sock_half():
+            try:
+                local.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+
         def _sock_close():
             try:
                 local.shutdown(socket.SHUT_RDWR)
@@ -1076,8 +1204,8 @@ def _bridge_handle_conn(local: socket.socket, hub: _Hub, wait: float) -> None:
             except Exception:
                 pass
 
-        _copy_bidir(_sock_read, _sock_write, _sock_close,
-                    stream.read, stream.write, stream.close)
+        _copy_bidir(_sock_read, _sock_write, _sock_half, _sock_close,
+                    stream.read, stream.write, stream.close, stream.close)
         log.info("bridge: сессия с %s закрыта", peer)
     except Exception as e:  # noqa: BLE001
         log.info("bridge: %s: %s", peer, e)
@@ -1093,24 +1221,43 @@ def run_bridge(args) -> int:
     if not tunnel:
         log.error("bridge: нужен -tunnel (или TUNNEL_ID)")
         return 1
-    try:
-        token = resolve_token(args.token, args.master, tunnel)
-    except BridgeError as e:
-        log.error("bridge: %s", e)
+    if not _valid_tunnel(tunnel):
+        log.error("bridge: tunnel id: нужно 8..64 символа [A-Za-z0-9_-]")
+        return 1
+    if args.wait <= 0:
+        log.error("bridge: -wait должен быть больше нуля")
         return 1
 
-    host, _, port_s = args.listen.rpartition(":")
-    host = host or "127.0.0.1"
     try:
-        port_n = int(port_s)
+        session_key = resolve_session_key(args.session_key, allow_auto=False)
+        if session_key:
+            owner_token, session_token = "", derive_session_token(session_key, tunnel)
+            log.info("bridge: session key принят")
+        else:
+            owner_token = resolve_token(args.token, args.master, tunnel)
+            session_token = ""
+            log.info("bridge: legacy-режим (owner-токен)")
+    except BridgeError as e:
+        log.error("bridge: %s (или укажи -session-key)", e)
+        return 1
+
+    try:
+        host, port_n = _parse_host_port(args.listen, 2222)
     except ValueError:
         log.error("bridge: неверный -listen %r (ожидается host:port)", args.listen)
         return 1
 
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        infos = socket.getaddrinfo(host, port_n, type=socket.SOCK_STREAM,
+                                   flags=socket.AI_PASSIVE)
+        family, socktype, proto, _canon, addr = infos[0]
+        srv = socket.socket(family, socktype, proto)
+    except OSError as e:
+        log.error("bridge: listen %s: %s", args.listen, e)
+        return 1
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        srv.bind((host, port_n))
+        srv.bind(addr)
     except OSError as e:
         log.error("bridge: listen %s: %s", args.listen, e)
         return 1
@@ -1120,7 +1267,8 @@ def run_bridge(args) -> int:
 
     hub = _Hub()
     threading.Thread(target=_bridge_session_manager,
-                     args=(args.relay, tunnel, token, args.wait, hub),
+                     args=(args.relay, tunnel, owner_token, session_token,
+                           args.wait, hub),
                      daemon=True).start()
 
     try:
@@ -1144,26 +1292,29 @@ def run_bridge(args) -> int:
 
 
 def _parse_duration(text: str) -> float:
-    """Парсер длительности в стиле Go flag.Duration: 15s, 1m, 500ms."""
+    """Парсер длительности в стиле Go: 15s, 1m, 500ms, 1m30s."""
     t = text.strip()
     if not t:
         raise argparse.ArgumentTypeError("пустая длительность")
-    units = (("ns", 1e-9), ("us", 1e-6), ("µs", 1e-6), ("ms", 1e-3),
-             ("s", 1.0), ("m", 60.0), ("h", 3600.0))
-    for suffix, mult in units:
-        if t.endswith(suffix):
-            try:
-                return float(t[:-len(suffix)]) * mult
-            except ValueError:
-                break
-    try:
-        return float(t)
-    except ValueError:
+    sign = 1.0
+    if t[0] in "+-":
+        if t[0] == "-":
+            sign = -1.0
+        t = t[1:].strip()
+    if not t:
+        raise argparse.ArgumentTypeError("пустая длительность")
+    if re.fullmatch(r"\d+(?:\.\d+)?", t):
+        return sign * float(t)
+    units = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "ms": 1e-3,
+             "s": 1.0, "m": 60.0, "h": 3600.0}
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)", t)
+    if not parts or "".join(num + unit for num, unit in parts) != t:
         raise argparse.ArgumentTypeError(
-            f"не удалось разобрать длительность: {text!r}") from None
+            f"не удалось разобрать длительность: {text!r}")
+    return sign * sum(float(num) * units[unit] for num, unit in parts)
 
 
-def _add_common(p: argparse.ArgumentParser) -> None:
+def _add_common(p: argparse.ArgumentParser, session_default: str = "") -> None:
     p.add_argument("-relay", "--relay",
                    default=os.environ.get("RELAY_URL", "http://127.0.0.1:8787"),
                    help="URL релея (http(s):// или ws(s)://)")
@@ -1172,10 +1323,13 @@ def _add_common(p: argparse.ArgumentParser) -> None:
                    help="id туннеля (минимум 8 символов)")
     p.add_argument("-token", "--token",
                    default=os.environ.get("RELAY_TOKEN", ""),
-                   help="готовый токен туннеля")
+                   help="owner-токен туннеля (только legacy)")
     p.add_argument("-master", "--master",
                    default=os.environ.get("SSH_BRIDGE_MASTER", ""),
-                   help="мастер-токен: токен туннеля будет выведен из него (HMAC)")
+                   help="owner-секрет: owner-токен будет выведен из него (HMAC)")
+    p.add_argument("-session-key", "--session-key",
+                   default=os.environ.get("SESSION_KEY", session_default),
+                   help="временный ключ агента: auto | ask | off | значение")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1186,14 +1340,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     pa = sub.add_parser("agent", help="на домашнем ПК: принимает SSH-потоки")
-    _add_common(pa)
+    _add_common(pa, session_default="auto")
     pa.add_argument("-target", "--target",
                     default=os.environ.get("SSHD_TARGET", "127.0.0.1:22"),
                     help="адрес sshd, куда дозваниваться")
 
     pb = sub.add_parser("bridge", help="на машине подключения: слушает локальный TCP")
     _add_common(pb)
-    pb.add_argument("-listen", "--listen", default="127.0.0.1:2222",
+    pb.add_argument("-listen", "--listen",
+                    default=os.environ.get("LISTEN_ADDR", "127.0.0.1:2222"),
                     help="адрес локального TCP-слушателя")
     pb.add_argument("-wait", "--wait", type=_parse_duration, default=15.0,
                     help="сколько ждать готовности туннеля (по умолчанию 15s)")

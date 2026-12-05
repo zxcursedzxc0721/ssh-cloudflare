@@ -1,48 +1,60 @@
-ssh-bridge для Termux (Android)
-================================
+ssh-bridge в Termux (Android)
+=============================
 
-Пакет даёт mост, чтобы подключаться по SSH с телефона к домашнему ПК
-(у ПК нет белого IP). Телефон = bridge + ssh-клиент, на ПК работает agent.
+Схема: телефон (bridge + ssh-клиент) -> Cloudflare Worker -> agent на домашнем ПК
+-> локальный sshd. Входящие порты и белый IP не нужны.
 
 Установка
 ---------
-1. Установи SSH-клиент:
+1. Установите SSH-клиент:
        pkg install openssh
-2. Распакуй и установи (из каталога пакета):
+2. Распакуйте архив и запустите установщик:
        sh install.sh
-3. Заполни конфиг:
-       nano ~/ssh-bridge/config.env      # TUNNEL_ID и SSH_BRIDGE_MASTER
-4. Подними мост (лучше в отдельной сессии Termux):
+3. Заполните конфиг:
+       nano ~/ssh-bridge/config.env
+   Нужны RELAY_URL, TUNNEL_ID и SESSION_KEY. SESSION_KEY печатает agent
+   на домашнем ПК при запуске.
+4. Запустите мост (держите Termux открытым):
        sh ~/ssh-bridge/start.sh
-   либо в фоне:
+   Или в фоне:
        nohup sh ~/ssh-bridge/start.sh >/dev/null 2>&1 &
-5. Подключайся:
-       ssh -p 2222 юзер@127.0.0.1
+5. Подключитесь:
+       ssh -p 2222 <user>@127.0.0.1
 
-Ключи
------
-sshd на ПК обычно с PasswordAuthentication no - добавь ключ телефона:
+Ключ действует, пока agent запущен. Перезапустили agent — возьмите новый
+SESSION_KEY из его вывода и обновите config.env.
+
+Если agent запущен с -session-key off (legacy), вместо SESSION_KEY заполните
+SSH_BRIDGE_MASTER.
+
+SSH-ключи
+---------
+Рекомендуется вход по ключам, а не по паролю.
+На телефоне:
        ssh-keygen -t ed25519
        cat ~/.ssh/id_ed25519.pub
-Скопируй вывод в C:\Users\<юзер>\.ssh\authorized_keys на ПК.
+Публичный ключ добавьте на домашний ПК:
+  - обычный пользователь: C:\Users\<user>\.ssh\authorized_keys
+  - администратор Windows: C:\ProgramData\ssh\administrators_authorized_keys
 
-Фоновый режим
--------------
+Энергосбережение
+----------------
 Чтобы Android не усыплял Termux:
        termux-wake-lock
-И отключи оптимизацию батареи для Termux (настройки Android).
+и в настройках приложения Termux выберите «Батарея -> Без ограничений».
+start.sh сам вызывает termux-wake-lock, если команда доступна.
 
 Если bridge не запускается
 --------------------------
-start.sh сам пробует сначала статический bridge (GOOS=linux), а при неудаче -
-PIE-фолбэк bridge-pie (GOOS=android, требует /system/bin/linker64).
-Сообщение "пробую PIE-фолбэк" означает, что статик устройство не взяло.
-Фолбэк есть только в arm64-пакете: android/arm + PIE требует cgo/NDK.
+start.sh сначала пробует обычный bridge (GOOS=linux), затем PIE-фолбэк
+bridge-pie (GOOS=android, /system/bin/linker64). Сообщение «использую
+PIE-фолбэк» — это нормально. PIE-фолбэк есть только в arm64-архиве.
 
-Обратный доступ (доступ к телефону с ПК)
-----------------------------------------
-Пакет содержит и agent. Чтобы дотянуться до телефона извне:
-       pkg install openssh && sshd          # Termux sshd слушает 8022
-       ~/ssh-bridge/agent -relay <RELAY_URL> -tunnel <ID> \
-           -master <MASTER> -target 127.0.0.1:8022
-А на ПК: ssh -p 2222 u0_aXXX@127.0.0.1
+Доступ к самому телефону
+-------------------------
+В архиве есть agent. Им можно открыть доступ к Termux-sshd (порт 8022):
+       pkg install openssh && sshd
+       ~/ssh-bridge/agent -relay "$RELAY_URL" -tunnel "$TUNNEL_ID" \
+           -master <OWNER_SECRET> -target 127.0.0.1:8022
+Затем с другой машины:
+       ssh -p 2222 <user>@127.0.0.1

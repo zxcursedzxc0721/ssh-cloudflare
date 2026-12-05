@@ -15,8 +15,9 @@ const (
 	CloseBadToken      = 4401
 	CloseNotPaired     = 4402
 	ClosePeerGone      = 4403
-	CloseBusy          = 4409
 	CloseReplaced      = 4410
+	// CloseRelayConfig — релей не настроен (нет AUTH_TOKEN).
+	CloseRelayConfig = 1011
 )
 
 // CloseNormal — штатное закрытие сессии.
@@ -32,15 +33,16 @@ const (
 
 // Hello — первый текстовый кадр после открытия WebSocket.
 type Hello struct {
-	V     int    `json:"v"`
-	Role  Role   `json:"role"`
-	Token string `json:"token"`
+	V       int    `json:"v"`
+	Role    Role   `json:"role"`
+	Token   string `json:"token,omitempty"`
+	Session string `json:"session,omitempty"`
 }
 
 // Control — служебные кадры от релея (и наши ping-запросы).
 //
 //	{"v":1,"ok":true}                        — hello принят
-//	{"v":1,"ok":false,"error":"busy"}        — hello отклонён
+//	{"v":1,"ok":false,"error":"bad token"}    — hello отклонён
 //	{"v":1,"event":"paired"}                 — оба конца в туннеле, сессия готова
 //	{"v":1,"event":"peer_closed"}            — противоположный конец отключился
 //	{"v":1,"pong":true}                      — ответ на {"v":1,"ping":true}

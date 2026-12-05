@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"os"
 
-	"sshbridge/internal/relayclient"
+	"github.com/zxcursedzxc0721/ssh-cloudflare/internal/relayclient"
 )
 
 func main() {
