@@ -143,16 +143,3 @@ $env:RELAY_URL = "https://ssh-bridge-relay.<аккаунт>.workers.dev"
 node relay\test\relay-test.mjs
 node test\e2e-tunnel.mjs
 ```
-
-## Статус и дорожная карта
-
-- [x] Фаза 0–1: релей + agent + bridge, живой ssh через локальный и боевой релей
-- [x] Фаза 2: HMAC-токены на каждый туннель (мастер — Worker secret)
-- [x] Фаза 3: yamux — параллельные ssh/scp через одно WS (проверено e2e)
-- [x] Фаза 4: reconnect с backoff+джиттером, takeover вместо busy, keepalive 15s
-      (проверено: убийство агента на ходу → ssh восстанавливается)
-- [x] Python-клиент `python/ssh_bridge.py` (stdlib-only, свой WS + свой yamux):
-      токен = Go байт-в-байт, все комбинации Go↔Python, мультиплекс,
-      переподключение, takeover, scp 2 МБ, relay-test 11/11, e2e 4/4
-- [ ] Фаза 5: установщик, сервисы — по решению владельца, пропущена
-- [ ] Фаза 6: метрики/наблюдаемость
