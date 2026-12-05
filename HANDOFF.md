@@ -50,7 +50,6 @@ F:\ssh\
   internal/reconnect/       Delay: backoff 1s→30s ±50% джиттер (math/rand/v2)
   termux/                   install.sh, start.sh, README.txt (LF!)
   python/ssh_bridge.py      PYTHON-КЛИЕНТ (один файл, только stdlib) — agent/bridge/token
-  test/e2e-tunnel.mjs       сквозной тест: эхо-sshd + agent + bridge + параллельные сессии
   build.ps1                 кросс-сборка под Windows/Android + упаковка tar.gz
   bin/                      бинарники (в git НЕ попадают)
   dist/                     ssh-bridge-termux-*.tar.gz (в git НЕ попадают)
@@ -160,7 +159,7 @@ ls -la ~/ssh-bridge/
 
 ## 9. ТЕСТЫ — ВСЕ ЗЕЛЁНЫЕ (локально и в проде)
 - `relay/test/relay-test.mjs` — 11 проверок: health, бинарник до hello→4400, плохой токен→4401, HMAC-hello, paired, форвард в обе стороны, ping/pong, takeover второго клиента, сессия после takeover, takeover агента, переиспользование. Токен: `createHmac("sha256",MASTER).update(TUNNEL).digest("hex")`, `TUNNEL="testtunnel1"`. Поддерживает `RELAY_URL` env.
-- `test/e2e-tunnel.mjs` — эхо-сервер fake sshd на `127.0.0.1:2220`, bridge на 2223, спавн `bin/agent.exe`+`bin/bridge.exe`, `echoSessionWithRetry` (повторы вместо waitForPort — **щуп порта создавал ЛОЖНУЮ сессию и давал busy!**), `concurrentSessions` (ДВА параллельных TCP-клиента → доказательство yamux), 100КБ round-trip. `TUNNEL="egotunnel1"`.
+- ~~`test/e2e-tunnel.mjs`~~ — **удалён из репозитория** (сквозной тест: эхо-sshd 2220, bridge 2223, параллельные сессии, 100КБ; знание о ловушке `waitForPort` сохранено в §12).
 - **Живой ssh**: ключ добавлен в authorized_keys; прямой ssh → `DIRECT-SSH-OK`; через туннель локально → `THROUGH-TUNNEL-OK`; в прод до фаз 2-4 → `PROD-THROUGH-TUNNEL-OK`; после фаз 2-4 локально → `YAMUX-SSH-OK-1`, рестарт агента → `YAMUX-SSH-OK-2-AFTER-AGENT-RESTART`; прод → `PROD-YAMUX-OK`; **пароль напрямую → `PASSWORD-LOGIN-OK`; пароль через туннель (tunnel=pwtest01, порт 2244) → `PASSWORD-THROUGH-TUNNEL-OK`; ключ через туннель → `KEY-THROUGH-TUNNEL-OK`**.
 - ssh-флаги для тестов: `-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=$env:TEMP\kh_test -p 2222 "$env:USERNAME@127.0.0.1"`.
 - **Python-клиент (2026-12-05, все зелёные)**: токен = Go байт-в-байт; ssh в комбинациях Py-мост+Go-агент / Py-агент+Go-мост / Py+Py; 3 параллельных ssh через один yamux (мультиплекс); убийство агента mid-session → мост переподключился, новый ssh поднялся; второй агент на туннель → кик 4410 (у обоих зацикливание киков — как у Go, штатно), после убийства лишнего — стабильно; `relay-test.mjs` 11/11 против прода; `e2e-tunnel.mjs` (с `RELAY_URL=<прод>`, без него ходит на 127.0.0.1:8787) 4/4; scp 2 МБ вверх и вниз через Python-туннель — SHA256 совпал; негативные CLI (нет -tunnel/-token, плохой -listen/-wait) → exit 1/2.
